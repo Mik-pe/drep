@@ -1,0 +1,2120 @@
+capability unsafe
+
+import .scan as scan
+
+// 256-bit byte class bitset (32 bytes, Copy, Sendable, Sync)
+pub struct CharClass {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+impl CharClass {
+    @inline(always)
+    @thread_safe
+    pub fn empty() -> Self {
+        Self { w0: u64(0), w1: u64(0), w2: u64(0), w3: u64(0) }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn all() -> Self {
+        m := u64(0).bit_not()
+        Self { w0: m, w1: m, w2: m, w3: m }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn set(&mut self, b: u8) {
+        idx := i32(b)
+        bit := u64(1).shl(idx.bit_and(63))
+        if idx < 64 {
+            self.w0 = self.w0.bit_or(bit)
+        } else if idx < 128 {
+            self.w1 = self.w1.bit_or(bit)
+        } else if idx < 192 {
+            self.w2 = self.w2.bit_or(bit)
+        } else {
+            self.w3 = self.w3.bit_or(bit)
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn clear_byte(&mut self, b: u8) {
+        idx := i32(b)
+        mask := u64(1).shl(idx.bit_and(63)).bit_not()
+        if idx < 64 {
+            self.w0 = self.w0.bit_and(mask)
+        } else if idx < 128 {
+            self.w1 = self.w1.bit_and(mask)
+        } else if idx < 192 {
+            self.w2 = self.w2.bit_and(mask)
+        } else {
+            self.w3 = self.w3.bit_and(mask)
+        }
+    }
+
+    @inline(always)
+    @thread_safe
+    pub fn contains(&self, b: u8) -> bool {
+        idx := i32(b)
+        bit := u64(1).shl(idx.bit_and(63))
+        if idx < 64 {
+            self.w0.bit_and(bit) != u64(0)
+        } else if idx < 128 {
+            self.w1.bit_and(bit) != u64(0)
+        } else if idx < 192 {
+            self.w2.bit_and(bit) != u64(0)
+        } else {
+            self.w3.bit_and(bit) != u64(0)
+        }
+    }
+
+    @thread_safe
+    pub fn invert(&mut self) {
+        self.w0 = self.w0.bit_not()
+        self.w1 = self.w1.bit_not()
+        self.w2 = self.w2.bit_not()
+        self.w3 = self.w3.bit_not()
+    }
+
+    @thread_safe
+    pub fn union_with(&mut self, other: CharClass) {
+        self.w0 = self.w0.bit_or(other.w0)
+        self.w1 = self.w1.bit_or(other.w1)
+        self.w2 = self.w2.bit_or(other.w2)
+        self.w3 = self.w3.bit_or(other.w3)
+    }
+
+    @thread_safe
+    pub fn set_range(&mut self, lo: u8, hi: u8) {
+        mut c := i32(lo)
+        end := i32(hi)
+        while c <= end {
+            self.set(u8(c))
+            c += 1
+        }
+    }
+
+    @thread_safe
+    pub fn add_ci(&mut self, b: u8) {
+        self.set(b)
+        if b >= b'a' && b <= b'z' {
+            self.set(b - u8(32))
+        } else if b >= b'A' && b <= b'Z' {
+            self.set(b + u8(32))
+        }
+    }
+
+    @thread_safe
+    pub fn expand_ascii_ci(&mut self) {
+        for c in 97..123 {
+            lo := u8(c)
+            hi := u8(c - 32)
+            if self.contains(lo) || self.contains(hi) {
+                self.set(lo)
+                self.set(hi)
+            }
+        }
+    }
+
+    @thread_safe
+    pub fn count(&self) -> i32 {
+        i32(self.w0.count_ones()) + i32(self.w1.count_ones()) + i32(self.w2.count_ones()) + i32(self.w3.count_ones())
+    }
+
+    @thread_safe
+    pub fn is_ci_alpha_pair(&self) -> Option<u8> {
+        if self.count() != 2 { return .None }
+        for c in 97..123 {
+            lo := u8(c)
+            hi := u8(c - 32)
+            if self.contains(lo) && self.contains(hi) {
+                return .Some(lo)
+            }
+        }
+        .None
+    }
+}
+
+fn class_digit() -> CharClass {
+    mut c := CharClass::empty()
+    c.set_range(b'0', b'9')
+    c
+}
+
+fn class_word() -> CharClass {
+    mut c := CharClass::empty()
+    c.set_range(b'0', b'9')
+    c.set_range(b'A', b'Z')
+    c.set_range(b'a', b'z')
+    c.set(b'_')
+    c
+}
+
+fn class_space() -> CharClass {
+    mut c := CharClass::empty()
+    c.set(b' ')
+    c.set(b'\t')
+    c.set(b'\n')
+    c.set(b'\r')
+    c.set(u8(11)) // \v
+    c.set(u8(12)) // \f
+    c
+}
+
+fn class_any_non_nl() -> CharClass {
+    mut c := CharClass::all()
+    c.clear_byte(b'\n')
+    c
+}
+
+// AST nodes in flat DOD pool
+const AST_EMPTY: i32 = 0
+const AST_BYTE: i32 = 1
+const AST_CLASS: i32 = 2
+const AST_ANCHOR_START: i32 = 3
+const AST_ANCHOR_END: i32 = 4
+const AST_WORD_BOUND: i32 = 5
+const AST_NON_WORD_BOUND: i32 = 6
+const AST_CONCAT: i32 = 7
+const AST_ALT: i32 = 8
+const AST_REPEAT: i32 = 9
+
+struct AstNode {
+    kind: i32,
+    byte_val: u8,
+    a: i32, // class_idx, child_start, or repeat child
+    b: i32, // child_len, or repeat min
+    c: i32, // repeat max (-1 = unbounded)
+    greedy: bool,
+}
+
+struct Parser {
+    src: []u8,
+    pos: i32,
+    ci: bool,
+    nodes: []AstNode,
+    children: []i32,
+    classes: []CharClass,
+    err: string,
+}
+
+impl Parser {
+    fn new(pat: &str, ignore_case: bool) -> Self {
+        mut src: []u8 = []
+        src.reserve(pat.len)
+        for b in pat.bytes() { src.push(b) }
+        Self {
+            src: move src,
+            pos: 0,
+            ci: ignore_case,
+            nodes: [],
+            children: [],
+            classes: [],
+            err: "",
+        }
+    }
+
+    fn push_node(&mut self, node: AstNode) -> i32 {
+        id := self.nodes.len
+        self.nodes.push(node)
+        id
+    }
+
+    fn push_class(&mut self, cls: CharClass) -> i32 {
+        id := self.classes.len
+        self.classes.push(cls)
+        id
+    }
+
+    fn make_empty(&mut self) -> i32 {
+        self.push_node(AstNode { kind: AST_EMPTY, byte_val: u8(0), a: 0, b: 0, c: 0, greedy: true })
+    }
+
+    fn make_literal_byte(&mut self, b: u8) -> i32 {
+        if self.ci && scan.is_ascii_alpha(b) {
+            mut cls := CharClass::empty()
+            cls.add_ci(b)
+            cid := self.push_class(cls)
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        self.push_node(AstNode { kind: AST_BYTE, byte_val: b, a: 0, b: 0, c: 0, greedy: true })
+    }
+
+    fn parse(&mut self) -> i32 {
+        root := self.parse_alt()
+        if self.err.len == 0 && self.pos < self.src.len {
+            self.err = "unexpected closing parenthesis or trailing token"
+        }
+        root
+    }
+
+    fn parse_alt(&mut self) -> i32 {
+        mut branches: []i32 = []
+        branches.push(self.parse_concat())
+        while self.err.len == 0 && self.pos < self.src.len && self.src[self.pos] == b'|' {
+            self.pos += 1
+            branches.push(self.parse_concat())
+        }
+        if branches.len == 1 { return branches[0] }
+        start := self.children.len
+        for bid in &branches { self.children.push(bid) }
+        self.push_node(AstNode { kind: AST_ALT, byte_val: u8(0), a: start, b: branches.len, c: 0, greedy: true })
+    }
+
+    fn parse_concat(&mut self) -> i32 {
+        mut items: []i32 = []
+        while self.err.len == 0 && self.pos < self.src.len {
+            b := self.src[self.pos]
+            if b == b'|' || b == b')' { break }
+            // Inline flag (?i) / (?-i) that modifies subsequent siblings in this group
+            if b == b'(' && self.pos + 2 < self.src.len && self.src[self.pos + 1] == b'?' {
+                if self.pos + 3 < self.src.len && self.src[self.pos + 2] == b'i' && self.src[self.pos + 3] == b')' {
+                    self.ci = true
+                    self.pos += 4
+                    continue
+                }
+                if self.pos + 4 < self.src.len && self.src[self.pos + 2] == b'-' && self.src[self.pos + 3] == b'i' && self.src[self.pos + 4] == b')' {
+                    self.ci = false
+                    self.pos += 5
+                    continue
+                }
+            }
+            item := self.parse_repeat()
+            if self.err.len > 0 { break }
+            items.push(item)
+        }
+        if items.len == 0 { return self.make_empty() }
+        if items.len == 1 { return items[0] }
+        start := self.children.len
+        for nid in &items { self.children.push(nid) }
+        self.push_node(AstNode { kind: AST_CONCAT, byte_val: u8(0), a: start, b: items.len, c: 0, greedy: true })
+    }
+
+    fn parse_repeat(&mut self) -> i32 {
+        mut node := self.parse_atom()
+        if self.err.len > 0 { return node }
+        while self.pos < self.src.len {
+            b := self.src[self.pos]
+            if b == b'*' {
+                self.pos += 1
+                mut greedy := true
+                if self.pos < self.src.len && self.src[self.pos] == b'?' {
+                    greedy = false
+                    self.pos += 1
+                }
+                node = self.push_node(AstNode { kind: AST_REPEAT, byte_val: u8(0), a: node, b: 0, c: -1, greedy: greedy })
+            } else if b == b'+' {
+                self.pos += 1
+                mut greedy := true
+                if self.pos < self.src.len && self.src[self.pos] == b'?' {
+                    greedy = false
+                    self.pos += 1
+                }
+                node = self.push_node(AstNode { kind: AST_REPEAT, byte_val: u8(0), a: node, b: 1, c: -1, greedy: greedy })
+            } else if b == b'?' {
+                self.pos += 1
+                mut greedy := true
+                if self.pos < self.src.len && self.src[self.pos] == b'?' {
+                    greedy = false
+                    self.pos += 1
+                }
+                node = self.push_node(AstNode { kind: AST_REPEAT, byte_val: u8(0), a: node, b: 0, c: 1, greedy: greedy })
+            } else if b == b'{' {
+                saved := self.pos
+                (ok, min_r, max_r) := self.try_parse_braces()
+                if !ok {
+                    self.pos = saved
+                    break
+                }
+                mut greedy := true
+                if self.pos < self.src.len && self.src[self.pos] == b'?' {
+                    greedy = false
+                    self.pos += 1
+                }
+                if min_r > 256 || (max_r > 0 && max_r > 256) {
+                    self.err = "repetition count too large (max 256)"
+                    return node
+                }
+                if max_r >= 0 && max_r < min_r {
+                    self.err = "invalid repetition range {m,n} where n < m"
+                    return node
+                }
+                node = self.push_node(AstNode { kind: AST_REPEAT, byte_val: u8(0), a: node, b: min_r, c: max_r, greedy: greedy })
+            } else {
+                break
+            }
+        }
+        node
+    }
+
+    fn try_parse_braces(&mut self) -> (bool, i32, i32) {
+        if self.pos >= self.src.len || self.src[self.pos] != b'{' { return (false, 0, 0) }
+        self.pos += 1
+        mut min_v := 0
+        mut has_min := false
+        while self.pos < self.src.len && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {
+            has_min = true
+            min_v = min_v * 10 + i32(self.src[self.pos] - b'0')
+            if min_v > 10000 { return (false, 0, 0) }
+            self.pos += 1
+        }
+        if !has_min { return (false, 0, 0) }
+        if self.pos < self.src.len && self.src[self.pos] == b'}' {
+            self.pos += 1
+            return (true, min_v, min_v)
+        }
+        if self.pos >= self.src.len || self.src[self.pos] != b',' {
+            return (false, 0, 0)
+        }
+        self.pos += 1
+        if self.pos < self.src.len && self.src[self.pos] == b'}' {
+            self.pos += 1
+            return (true, min_v, -1)
+        }
+        mut max_v := 0
+        mut has_max := false
+        while self.pos < self.src.len && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {
+            has_max = true
+            max_v = max_v * 10 + i32(self.src[self.pos] - b'0')
+            if max_v > 10000 { return (false, 0, 0) }
+            self.pos += 1
+        }
+        if !has_max || self.pos >= self.src.len || self.src[self.pos] != b'}' {
+            return (false, 0, 0)
+        }
+        self.pos += 1
+        (true, min_v, max_v)
+    }
+
+    fn parse_atom(&mut self) -> i32 {
+        if self.pos >= self.src.len {
+            return self.make_empty()
+        }
+        b := self.src[self.pos]
+        if b == b'(' {
+            self.pos += 1
+            saved_ci := self.ci
+            if self.pos < self.src.len && self.src[self.pos] == b'?' {
+                self.pos += 1
+                if self.pos < self.src.len && self.src[self.pos] == b':' {
+                    self.pos += 1
+                } else if self.pos + 1 < self.src.len && self.src[self.pos] == b'i' && self.src[self.pos + 1] == b':' {
+                    self.ci = true
+                    self.pos += 2
+                } else if self.pos + 2 < self.src.len && self.src[self.pos] == b'-' && self.src[self.pos + 1] == b'i' && self.src[self.pos + 2] == b':' {
+                    self.ci = false
+                    self.pos += 3
+                } else {
+                    self.err = "unsupported group modifier '(?..."
+                    return self.make_empty()
+                }
+            }
+            inner := self.parse_alt()
+            self.ci = saved_ci
+            if self.err.len > 0 { return inner }
+            if self.pos >= self.src.len || self.src[self.pos] != b')' {
+                self.err = "unclosed group '('"
+                return inner
+            }
+            self.pos += 1
+            return inner
+        }
+        if b == b'[' {
+            return self.parse_class()
+        }
+        if b == b'.' {
+            self.pos += 1
+            cid := self.push_class(class_any_non_nl())
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if b == b'^' {
+            self.pos += 1
+            return self.push_node(AstNode { kind: AST_ANCHOR_START, byte_val: u8(0), a: 0, b: 0, c: 0, greedy: true })
+        }
+        if b == b'$' {
+            self.pos += 1
+            return self.push_node(AstNode { kind: AST_ANCHOR_END, byte_val: u8(0), a: 0, b: 0, c: 0, greedy: true })
+        }
+        if b == b'\\' {
+            return self.parse_escape()
+        }
+        if b == b'*' || b == b'+' || b == b'?' {
+            self.err = "quantifier with nothing to repeat"
+            return self.make_empty()
+        }
+        self.pos += 1
+        self.make_literal_byte(b)
+    }
+
+    fn parse_escape(&mut self) -> i32 {
+        self.pos += 1 // skip '\'
+        if self.pos >= self.src.len {
+            self.err = "trailing backslash in regex"
+            return self.make_empty()
+        }
+        c := self.src[self.pos]
+        self.pos += 1
+        if c == b'd' {
+            cid := self.push_class(class_digit())
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b'D' {
+            mut cls := class_digit()
+            cls.invert()
+            cls.clear_byte(b'\n')
+            cid := self.push_class(cls)
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b'w' {
+            cid := self.push_class(class_word())
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b'W' {
+            mut cls := class_word()
+            cls.invert()
+            cls.clear_byte(b'\n')
+            cid := self.push_class(cls)
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b's' {
+            mut cls := class_space()
+            cls.clear_byte(b'\n')
+            cid := self.push_class(cls)
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b'S' {
+            mut cls := class_space()
+            cls.invert()
+            cls.clear_byte(b'\n')
+            cid := self.push_class(cls)
+            return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+        }
+        if c == b'b' {
+            return self.push_node(AstNode { kind: AST_WORD_BOUND, byte_val: u8(0), a: 0, b: 0, c: 0, greedy: true })
+        }
+        if c == b'B' {
+            return self.push_node(AstNode { kind: AST_NON_WORD_BOUND, byte_val: u8(0), a: 0, b: 0, c: 0, greedy: true })
+        }
+        if c == b'n' { return self.make_literal_byte(b'\n') }
+        if c == b'r' { return self.make_literal_byte(b'\r') }
+        if c == b't' { return self.make_literal_byte(b'\t') }
+        if c == b'f' { return self.make_literal_byte(u8(12)) }
+        if c == b'v' { return self.make_literal_byte(u8(11)) }
+        if c == b'x' && self.pos + 1 < self.src.len {
+            h1 := hex_val(self.src[self.pos])
+            h2 := hex_val(self.src[self.pos + 1])
+            if h1 >= 0 && h2 >= 0 {
+                self.pos += 2
+                return self.make_literal_byte(u8(h1 * 16 + h2))
+            }
+        }
+        self.make_literal_byte(c)
+    }
+
+    fn parse_class(&mut self) -> i32 {
+        self.pos += 1 // skip '['
+        mut negated := false
+        if self.pos < self.src.len && self.src[self.pos] == b'^' {
+            negated = true
+            self.pos += 1
+        }
+        mut cls := CharClass::empty()
+        mut first := true
+        while self.pos < self.src.len {
+            b := self.src[self.pos]
+            if b == b']' && !first {
+                self.pos += 1
+                if self.ci { cls.expand_ascii_ci() }
+                if negated {
+                    cls.invert()
+                    cls.clear_byte(b'\n')
+                }
+                cid := self.push_class(cls)
+                return self.push_node(AstNode { kind: AST_CLASS, byte_val: u8(0), a: cid, b: 0, c: 0, greedy: true })
+            }
+            first = false
+
+            if b == b'\\' && self.pos + 1 < self.src.len {
+                next_c := self.src[self.pos + 1]
+                if next_c == b'd' { cls.union_with(class_digit()); self.pos += 2; continue }
+                if next_c == b'D' { mut t := class_digit(); t.invert(); cls.union_with(t); self.pos += 2; continue }
+                if next_c == b'w' { cls.union_with(class_word()); self.pos += 2; continue }
+                if next_c == b'W' { mut t := class_word(); t.invert(); cls.union_with(t); self.pos += 2; continue }
+                if next_c == b's' { cls.union_with(class_space()); self.pos += 2; continue }
+                if next_c == b'S' { mut t := class_space(); t.invert(); cls.union_with(t); self.pos += 2; continue }
+            }
+
+            lo := self.read_class_atom()
+            if self.pos + 1 < self.src.len && self.src[self.pos] == b'-' && self.src[self.pos + 1] != b']' {
+                self.pos += 1 // skip '-'
+                hi := self.read_class_atom()
+                if lo <= hi {
+                    cls.set_range(lo, hi)
+                } else {
+                    self.err = "invalid character range in [...]"
+                    return self.make_empty()
+                }
+            } else {
+                cls.set(lo)
+            }
+        }
+        self.err = "unclosed character class '['"
+        self.make_empty()
+    }
+
+    fn read_class_atom(&mut self) -> u8 {
+        b := self.src[self.pos]
+        self.pos += 1
+        if b == b'\\' && self.pos < self.src.len {
+            c := self.src[self.pos]
+            self.pos += 1
+            if c == b'n' { return b'\n' }
+            if c == b'r' { return b'\r' }
+            if c == b't' { return b'\t' }
+            if c == b'f' { return u8(12) }
+            if c == b'v' { return u8(11) }
+            if c == b'x' && self.pos + 1 < self.src.len {
+                h1 := hex_val(self.src[self.pos])
+                h2 := hex_val(self.src[self.pos + 1])
+                if h1 >= 0 && h2 >= 0 {
+                    self.pos += 2
+                    return u8(h1 * 16 + h2)
+                }
+            }
+            return c
+        }
+        b
+    }
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { return i32(b - b'0') }
+    if b >= b'a' && b <= b'f' { return i32(b - b'a') + 10 }
+    if b >= b'A' && b <= b'F' { return i32(b - b'A') + 10 }
+    -1
+}
+
+// --- Static AST Analysis ---
+
+struct LiteralExtraction {
+    ok: bool,
+    ci: bool,
+    bytes: []u8,
+    has_prev_cls: bool,
+    prev_cls: CharClass,
+    has_next_cls: bool,
+    next_cls: CharClass,
+}
+
+fn empty_lit_extract() -> LiteralExtraction {
+    LiteralExtraction {
+        ok: false,
+        ci: false,
+        bytes: [],
+        has_prev_cls: false,
+        prev_cls: CharClass::empty(),
+        has_next_cls: false,
+        next_cls: CharClass::empty(),
+    }
+}
+
+// Computes the set of last consumable bytes of an AST node. Returns true if nullable.
+fn compute_last_bytes(p: &Parser, node_id: i32, out: &mut CharClass) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_EMPTY || node.kind == AST_ANCHOR_START || node.kind == AST_ANCHOR_END ||
+        node.kind == AST_WORD_BOUND || node.kind == AST_NON_WORD_BOUND {
+        return true
+    }
+    if node.kind == AST_BYTE {
+        out.set(node.byte_val)
+        return false
+    }
+    if node.kind == AST_CLASS {
+        out.union_with(p.classes[node.a])
+        return false
+    }
+    if node.kind == AST_REPEAT {
+        inner_null := compute_last_bytes(p, node.a, out)
+        return node.b == 0 || inner_null
+    }
+    if node.kind == AST_CONCAT {
+        mut i := node.b - 1
+        while i >= 0 {
+            if !compute_last_bytes(p, p.children[node.a + i], out) {
+                return false
+            }
+            i -= 1
+        }
+        return true
+    }
+    if node.kind == AST_ALT {
+        mut nullable := false
+        for i in 0..node.b {
+            if compute_last_bytes(p, p.children[node.a + i], out) {
+                nullable = true
+            }
+        }
+        return nullable
+    }
+    true
+}
+
+fn try_extract_exact_literal(p: &Parser, node_id: i32, out: &mut []u8, ci_out: &mut bool) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_EMPTY { return true }
+    if node.kind == AST_BYTE {
+        out.push(node.byte_val)
+        return true
+    }
+    if node.kind == AST_CLASS {
+        match p.classes[node.a].is_ci_alpha_pair() {
+            .Some(lo) => {
+                ci_out = true
+                out.push(lo)
+                return true
+            },
+            .None => { return false },
+        }
+    }
+    if node.kind == AST_CONCAT {
+        for i in 0..node.b {
+            cid := p.children[node.a + i]
+            if !try_extract_exact_literal(p, cid, out, ci_out) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub struct ExactAnalysis {
+    is_exact_literal: bool,
+    exact_ci: bool,
+    exact_bytes: []u8,
+    is_exact_multi: bool,
+    multi_ci: bool,
+    multi_literals: [][]u8,
+}
+
+fn analyze_exact(p: &Parser, root: i32) -> ExactAnalysis {
+    mut single: []u8 = []
+    mut single_ci := false
+    if try_extract_exact_literal(p, root, &mut single, &mut single_ci) {
+        if single_ci {
+            for i in 0..single.len { single[i] = scan.ascii_lower(single[i]) }
+        }
+        return ExactAnalysis {
+            is_exact_literal: true,
+            exact_ci: single_ci,
+            exact_bytes: move single,
+            is_exact_multi: false,
+            multi_ci: false,
+            multi_literals: [],
+        }
+    }
+
+    node := p.nodes[root]
+    if node.kind == AST_ALT && node.b >= 2 && node.b <= 64 {
+        mut lits: [][]u8 = []
+        mut any_ci := false
+        mut all_ok := true
+        for i in 0..node.b {
+            cid := p.children[node.a + i]
+            mut buf: []u8 = []
+            mut bci := false
+            if !try_extract_exact_literal(p, cid, &mut buf, &mut bci) || buf.len == 0 {
+                all_ok = false
+                break
+            }
+            if bci { any_ci = true }
+            lits.push(move buf)
+        }
+        if all_ok {
+            if any_ci {
+                for li in 0..lits.len {
+                    for bi in 0..lits[li].len {
+                        lits[li][bi] = scan.ascii_lower(lits[li][bi])
+                    }
+                }
+            }
+            return ExactAnalysis {
+                is_exact_literal: false,
+                exact_ci: false,
+                exact_bytes: [],
+                is_exact_multi: true,
+                multi_ci: any_ci,
+                multi_literals: move lits,
+            }
+        }
+    }
+
+    ExactAnalysis {
+        is_exact_literal: false,
+        exact_ci: false,
+        exact_bytes: [],
+        is_exact_multi: false,
+        multi_ci: false,
+        multi_literals: [],
+    }
+}
+
+fn score_literal(lit: &[]u8, ci: bool) -> i32 {
+    if lit.len == 0 { return -1 }
+    mut rarest := 255
+    for b in lit {
+        mut f := i32(scan.BYTE_FREQ[i32(b)])
+        if ci && scan.is_ascii_alpha(b) {
+            lo := scan.ascii_lower(b)
+            hi := lo - u8(32)
+            f = i32(scan.BYTE_FREQ[i32(lo)]) + i32(scan.BYTE_FREQ[i32(hi)])
+            if f > 255 { f = 255 }
+        }
+        if f < rarest { rarest = f }
+    }
+    // Prefer longer literals and rarer bytes; strongly prefer case-sensitive (memchr) over CI-alpha
+    mut score := lit.len * 45 + (255 - rarest)
+    if ci {
+        mut has_non_alpha := false
+        for b in lit {
+            if !scan.is_ascii_alpha(b) { has_non_alpha = true; break }
+        }
+        if !has_non_alpha { score -= 40 }
+    }
+    score
+}
+
+fn extract_best_required_literal(p: &Parser, node_id: i32) -> LiteralExtraction {
+    node := p.nodes[node_id]
+    if node.kind == AST_BYTE {
+        return LiteralExtraction {
+            ok: true, ci: false, bytes: [node.byte_val],
+            has_prev_cls: false, prev_cls: CharClass::empty(),
+            has_next_cls: false, next_cls: CharClass::empty(),
+        }
+    }
+    if node.kind == AST_CLASS {
+        match p.classes[node.a].is_ci_alpha_pair() {
+            .Some(lo) => {
+                return LiteralExtraction {
+                    ok: true, ci: true, bytes: [lo],
+                    has_prev_cls: false, prev_cls: CharClass::empty(),
+                    has_next_cls: false, next_cls: CharClass::empty(),
+                }
+            },
+            .None => { return empty_lit_extract() },
+        }
+    }
+    if node.kind == AST_REPEAT {
+        if node.b >= 1 {
+            inner := extract_best_required_literal(p, node.a)
+            if inner.ok {
+                if p.nodes[node.a].kind == AST_BYTE && node.b >= 2 && node.b <= 16 {
+                    mut rep: []u8 = []
+                    for _ in 0..node.b { rep.push(p.nodes[node.a].byte_val) }
+                    return LiteralExtraction {
+                        ok: true, ci: false, bytes: move rep,
+                        has_prev_cls: false, prev_cls: CharClass::empty(),
+                        has_next_cls: false, next_cls: CharClass::empty(),
+                    }
+                }
+                return inner
+            }
+        }
+        return empty_lit_extract()
+    }
+    if node.kind == AST_CONCAT {
+        mut best := empty_lit_extract()
+        mut best_score := -1
+
+        mut run: []u8 = []
+        mut run_ci := false
+        mut run_start_i := -1
+
+        for i in 0..node.b {
+            cid := p.children[node.a + i]
+            cn := p.nodes[cid]
+            if cn.kind == AST_BYTE {
+                if run.len == 0 { run_start_i = i }
+                if run_ci {
+                    run.push(scan.ascii_lower(cn.byte_val))
+                } else {
+                    run.push(cn.byte_val)
+                }
+            } else if cn.kind == AST_CLASS {
+                match p.classes[cn.a].is_ci_alpha_pair() {
+                    .Some(lo) => {
+                        if run.len == 0 { run_start_i = i }
+                        if !run_ci {
+                            for k in 0..run.len { run[k] = scan.ascii_lower(run[k]) }
+                            run_ci = true
+                        }
+                        run.push(lo)
+                    },
+                    .None => {
+                        if run.len > 0 {
+                            mut prev_cls := CharClass::empty()
+                            mut has_prev := false
+                            if run_start_i > 0 {
+                                mut pk := run_start_i - 1
+                                mut p_null := true
+                                while pk >= 0 {
+                                    if !compute_last_bytes(p, p.children[node.a + pk], &mut prev_cls) {
+                                        p_null = false
+                                        break
+                                    }
+                                    pk -= 1
+                                }
+                                if !p_null && prev_cls.count() > 0 && prev_cls.count() < 200 {
+                                    has_prev = true
+                                }
+                            }
+                            mut next_cls := CharClass::empty()
+                            mut has_next := false
+                            mut nk := i
+                            mut n_null := true
+                            while nk < node.b {
+                                if !compute_first_bytes(p, p.children[node.a + nk], &mut next_cls) {
+                                    n_null = false
+                                    break
+                                }
+                                nk += 1
+                            }
+                            if !n_null && next_cls.count() > 0 && next_cls.count() < 200 {
+                                has_next = true
+                            }
+                            mut sc := score_literal(&run, run_ci)
+                            if has_prev && prev_cls.count() <= 32 { sc += 25 }
+                            if has_next && next_cls.count() <= 32 { sc += 25 }
+                            if sc > best_score {
+                                best_score = sc
+                                best = LiteralExtraction {
+                                    ok: true, ci: run_ci, bytes: run.clone(),
+                                    has_prev_cls: has_prev, prev_cls: prev_cls,
+                                    has_next_cls: has_next, next_cls: next_cls,
+                                }
+                            }
+                            run.clear()
+                            run_ci = false
+                            run_start_i = -1
+                        }
+                    },
+                }
+            } else {
+                if run.len > 0 {
+                    mut prev_cls := CharClass::empty()
+                    mut has_prev := false
+                    if run_start_i > 0 {
+                        mut pk := run_start_i - 1
+                        mut p_null := true
+                        while pk >= 0 {
+                            if !compute_last_bytes(p, p.children[node.a + pk], &mut prev_cls) {
+                                p_null = false
+                                break
+                            }
+                            pk -= 1
+                        }
+                        if !p_null && prev_cls.count() > 0 && prev_cls.count() < 200 {
+                            has_prev = true
+                        }
+                    }
+                    mut next_cls := CharClass::empty()
+                    mut has_next := false
+                    mut nk := i
+                    mut n_null := true
+                    while nk < node.b {
+                        if !compute_first_bytes(p, p.children[node.a + nk], &mut next_cls) {
+                            n_null = false
+                            break
+                        }
+                        nk += 1
+                    }
+                    if !n_null && next_cls.count() > 0 && next_cls.count() < 200 {
+                        has_next = true
+                    }
+                    mut sc := score_literal(&run, run_ci)
+                    if has_prev && prev_cls.count() <= 32 { sc += 25 }
+                    if has_next && next_cls.count() <= 32 { sc += 25 }
+                    if sc > best_score {
+                        best_score = sc
+                        best = LiteralExtraction {
+                            ok: true, ci: run_ci, bytes: run.clone(),
+                            has_prev_cls: has_prev, prev_cls: prev_cls,
+                            has_next_cls: has_next, next_cls: next_cls,
+                        }
+                    }
+                    run.clear()
+                    run_ci = false
+                    run_start_i = -1
+                }
+                sub := extract_best_required_literal(p, cid)
+                if sub.ok {
+                    sc := score_literal(&sub.bytes, sub.ci)
+                    if sc > best_score {
+                        best_score = sc
+                        best = move sub
+                    }
+                }
+            }
+        }
+        if run.len > 0 {
+            mut prev_cls := CharClass::empty()
+            mut has_prev := false
+            if run_start_i > 0 {
+                mut pk := run_start_i - 1
+                mut p_null := true
+                while pk >= 0 {
+                    if !compute_last_bytes(p, p.children[node.a + pk], &mut prev_cls) {
+                        p_null = false
+                        break
+                    }
+                    pk -= 1
+                }
+                if !p_null && prev_cls.count() > 0 && prev_cls.count() < 200 {
+                    has_prev = true
+                }
+            }
+            mut sc := score_literal(&run, run_ci)
+            if has_prev && prev_cls.count() <= 32 { sc += 25 }
+            if sc > best_score {
+                best = LiteralExtraction {
+                    ok: true, ci: run_ci, bytes: move run,
+                    has_prev_cls: has_prev, prev_cls: prev_cls,
+                    has_next_cls: false, next_cls: CharClass::empty(),
+                }
+            }
+        }
+        return best
+    }
+    if node.kind == AST_ALT && node.b >= 2 {
+        mut first_b: []u8 = []
+        mut any_ci := false
+        first_cid := p.children[node.a]
+        if !extract_leading_literal(p, first_cid, &mut first_b, &mut any_ci) || first_b.len == 0 {
+            return empty_lit_extract()
+        }
+        mut common_len := first_b.len
+        for i in 1..node.b {
+            mut other: []u8 = []
+            mut oci := false
+            if !extract_leading_literal(p, p.children[node.a + i], &mut other, &mut oci) {
+                return empty_lit_extract()
+            }
+            if oci && !any_ci {
+                for k in 0..common_len { first_b[k] = scan.ascii_lower(first_b[k]) }
+                any_ci = true
+            }
+            if other.len < common_len { common_len = other.len }
+            mut k := 0
+            while k < common_len {
+                ob := if any_ci { scan.ascii_lower(other[k]) } else { other[k] }
+                if first_b[k] != ob { break }
+                k += 1
+            }
+            common_len = k
+            if common_len == 0 {
+                return empty_lit_extract()
+            }
+        }
+        mut res: []u8 = []
+        for k in 0..common_len { res.push(first_b[k]) }
+        return LiteralExtraction {
+            ok: true, ci: any_ci, bytes: move res,
+            has_prev_cls: false, prev_cls: CharClass::empty(),
+            has_next_cls: false, next_cls: CharClass::empty(),
+        }
+    }
+    empty_lit_extract()
+}
+
+fn extract_leading_literal(p: &Parser, node_id: i32, out: &mut []u8, ci_out: &mut bool) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_BYTE {
+        out.push(if ci_out { scan.ascii_lower(node.byte_val) } else { node.byte_val })
+        return true
+    }
+    if node.kind == AST_CLASS {
+        match p.classes[node.a].is_ci_alpha_pair() {
+            .Some(lo) => {
+                if !ci_out {
+                    for k in 0..out.len { out[k] = scan.ascii_lower(out[k]) }
+                    ci_out = true
+                }
+                out.push(lo)
+                return true
+            },
+            .None => { return out.len > 0 },
+        }
+    }
+    if node.kind == AST_CONCAT {
+        for i in 0..node.b {
+            cid := p.children[node.a + i]
+            cn := p.nodes[cid]
+            if cn.kind == AST_ANCHOR_START && out.len == 0 { continue }
+            if cn.kind == AST_BYTE {
+                out.push(if ci_out { scan.ascii_lower(cn.byte_val) } else { cn.byte_val })
+            } else if cn.kind == AST_CLASS {
+                match p.classes[cn.a].is_ci_alpha_pair() {
+                    .Some(lo) => {
+                        if !ci_out {
+                            for k in 0..out.len { out[k] = scan.ascii_lower(out[k]) }
+                            ci_out = true
+                        }
+                        out.push(lo)
+                    },
+                    .None => { break },
+                }
+            } else {
+                break
+            }
+        }
+        return out.len > 0
+    }
+    false
+}
+
+fn ast_is_nullable(p: &Parser, node_id: i32) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_EMPTY || node.kind == AST_ANCHOR_START || node.kind == AST_ANCHOR_END ||
+        node.kind == AST_WORD_BOUND || node.kind == AST_NON_WORD_BOUND {
+        return true
+    }
+    if node.kind == AST_BYTE || node.kind == AST_CLASS { return false }
+    if node.kind == AST_REPEAT {
+        if node.b == 0 { return true }
+        return ast_is_nullable(p, node.a)
+    }
+    if node.kind == AST_CONCAT {
+        for i in 0..node.b {
+            if !ast_is_nullable(p, p.children[node.a + i]) { return false }
+        }
+        return true
+    }
+    if node.kind == AST_ALT {
+        for i in 0..node.b {
+            if ast_is_nullable(p, p.children[node.a + i]) { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn ast_is_anchored_start(p: &Parser, node_id: i32) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_ANCHOR_START { return true }
+    if node.kind == AST_CONCAT {
+        if node.b == 0 { return false }
+        return ast_is_anchored_start(p, p.children[node.a])
+    }
+    if node.kind == AST_ALT {
+        if node.b == 0 { return false }
+        for i in 0..node.b {
+            if !ast_is_anchored_start(p, p.children[node.a + i]) { return false }
+        }
+        return true
+    }
+    if node.kind == AST_REPEAT {
+        return node.b >= 1 && ast_is_anchored_start(p, node.a)
+    }
+    false
+}
+
+// Computes the set of first consumable bytes. Returns true if the node can match empty (nullable).
+fn compute_first_bytes(p: &Parser, node_id: i32, out: &mut CharClass) -> bool {
+    node := p.nodes[node_id]
+    if node.kind == AST_EMPTY || node.kind == AST_ANCHOR_START || node.kind == AST_ANCHOR_END ||
+        node.kind == AST_WORD_BOUND || node.kind == AST_NON_WORD_BOUND {
+        return true
+    }
+    if node.kind == AST_BYTE {
+        out.set(node.byte_val)
+        return false
+    }
+    if node.kind == AST_CLASS {
+        out.union_with(p.classes[node.a])
+        return false
+    }
+    if node.kind == AST_REPEAT {
+        inner_null := compute_first_bytes(p, node.a, out)
+        return node.b == 0 || inner_null
+    }
+    if node.kind == AST_CONCAT {
+        for i in 0..node.b {
+            if !compute_first_bytes(p, p.children[node.a + i], out) {
+                return false
+            }
+        }
+        return true
+    }
+    if node.kind == AST_ALT {
+        mut nullable := false
+        for i in 0..node.b {
+            if compute_first_bytes(p, p.children[node.a + i], out) {
+                nullable = true
+            }
+        }
+        return nullable
+    }
+    true
+}
+
+// --- Thompson NFA ---
+
+pub const INST_MATCH: i32 = 0
+pub const INST_BYTE: i32 = 1
+pub const INST_CLASS: i32 = 2
+pub const INST_SPLIT: i32 = 3
+pub const INST_JUMP: i32 = 4
+pub const INST_START: i32 = 5
+pub const INST_END: i32 = 6
+pub const INST_WORD: i32 = 7
+pub const INST_NON_WORD: i32 = 8
+
+pub struct NfaInst {
+    op: i32,
+    byte_val: u8,
+    a: i32, // next state or class_idx (for CLASS, b is next!)
+    b: i32, // second branch for SPLIT, or next for CLASS
+}
+
+struct NfaCompiler {
+    insts: []NfaInst,
+    has_word_boundary: bool,
+    has_start_anchor: bool,
+    has_end_anchor: bool,
+}
+
+impl NfaCompiler {
+    fn new() -> Self {
+        Self {
+            insts: [],
+            has_word_boundary: false,
+            has_start_anchor: false,
+            has_end_anchor: false,
+        }
+    }
+
+    fn emit(&mut self, inst: NfaInst) -> i32 {
+        id := self.insts.len
+        self.insts.push(inst)
+        id
+    }
+
+    // Compiles AST node `node_id` so that on match it jumps to `next_target`.
+    // Returns entry instruction ID.
+    fn compile(&mut self, p: &Parser, node_id: i32, next_target: i32) -> i32 {
+        node := p.nodes[node_id]
+        if node.kind == AST_EMPTY {
+            return next_target
+        }
+        if node.kind == AST_BYTE {
+            return self.emit(NfaInst { op: INST_BYTE, byte_val: node.byte_val, a: next_target, b: 0 })
+        }
+        if node.kind == AST_CLASS {
+            return self.emit(NfaInst { op: INST_CLASS, byte_val: u8(0), a: node.a, b: next_target })
+        }
+        if node.kind == AST_ANCHOR_START {
+            self.has_start_anchor = true
+            return self.emit(NfaInst { op: INST_START, byte_val: u8(0), a: next_target, b: 0 })
+        }
+        if node.kind == AST_ANCHOR_END {
+            self.has_end_anchor = true
+            return self.emit(NfaInst { op: INST_END, byte_val: u8(0), a: next_target, b: 0 })
+        }
+        if node.kind == AST_WORD_BOUND {
+            self.has_word_boundary = true
+            return self.emit(NfaInst { op: INST_WORD, byte_val: u8(0), a: next_target, b: 0 })
+        }
+        if node.kind == AST_NON_WORD_BOUND {
+            self.has_word_boundary = true
+            return self.emit(NfaInst { op: INST_NON_WORD, byte_val: u8(0), a: next_target, b: 0 })
+        }
+        if node.kind == AST_CONCAT {
+            mut target := next_target
+            mut i := node.b - 1
+            while i >= 0 {
+                cid := p.children[node.a + i]
+                target = self.compile(p, cid, target)
+                i -= 1
+            }
+            return target
+        }
+        if node.kind == AST_ALT {
+            if node.b == 0 { return next_target }
+            mut cur := self.compile(p, p.children[node.a + node.b - 1], next_target)
+            mut i := node.b - 2
+            while i >= 0 {
+                lhs := self.compile(p, p.children[node.a + i], next_target)
+                cur = self.emit(NfaInst { op: INST_SPLIT, byte_val: u8(0), a: lhs, b: cur })
+                i -= 1
+            }
+            return cur
+        }
+        if node.kind == AST_REPEAT {
+            child := node.a
+            min_r := node.b
+            max_r := node.c
+            greedy := node.greedy
+
+            mut target := next_target
+            if max_r < 0 {
+                // Unbounded tail: child*
+                split_id := self.emit(NfaInst { op: INST_SPLIT, byte_val: u8(0), a: 0, b: 0 })
+                body_entry := self.compile(p, child, split_id)
+                if greedy {
+                    self.insts[split_id].a = body_entry
+                    self.insts[split_id].b = target
+                } else {
+                    self.insts[split_id].a = target
+                    self.insts[split_id].b = body_entry
+                }
+                target = split_id
+            } else if max_r > min_r {
+                // Optional tail: (max_r - min_r) copies of child?
+                opt_count := max_r - min_r
+                for _ in 0..opt_count {
+                    body_entry := self.compile(p, child, target)
+                    if greedy {
+                        target = self.emit(NfaInst { op: INST_SPLIT, byte_val: u8(0), a: body_entry, b: target })
+                    } else {
+                        target = self.emit(NfaInst { op: INST_SPLIT, byte_val: u8(0), a: target, b: body_entry })
+                    }
+                }
+            }
+            // Mandatory prefix: min_r copies of child
+            for _ in 0..min_r {
+                target = self.compile(p, child, target)
+            }
+            return target
+        }
+        next_target
+    }
+}
+
+pub const FIRST_NONE: i32 = 0
+pub const FIRST_ONE: i32 = 1
+pub const FIRST_TWO: i32 = 2
+pub const FIRST_THREE: i32 = 3
+pub const FIRST_TABLE: i32 = 4
+pub const FIRST_RANGE: i32 = 5
+
+// Immutable compiled Regex (Sendable + Sync!)
+pub struct CompiledRegex {
+    insts: []NfaInst,
+    classes: []CharClass,
+    start: i32,
+    has_word_boundary: bool,
+    has_start_anchor: bool,
+    has_end_anchor: bool,
+    anchored_start: bool,
+    can_match_empty: bool,
+    // Prefilter: required literal inside every matching line + neighbor class guards
+    has_req_literal: bool,
+    req_literal: []u8,
+    req_literal_ci: bool,
+    req_rare1: usize,
+    req_rare2: usize,
+    req_rare1_alpha: bool,
+    req_has_prev_cls: bool,
+    req_prev_cls: CharClass,
+    req_has_next_cls: bool,
+    req_next_cls: CharClass,
+    // First-byte accelerator for DFA/NFA
+    first_kind: i32,
+    first_b0: u8,
+    first_b1: u8,
+    first_b2: u8,
+    first_table: [u8; 256],
+}
+
+pub struct CompileOutput {
+    regex: CompiledRegex,
+    exact: ExactAnalysis,
+}
+
+pub fn compile(pattern: &str, ignore_case: bool) -> Result<CompileOutput, string> {
+    mut parser := Parser::new(pattern, ignore_case)
+    root := parser.parse()
+    if parser.err.len > 0 {
+        return .Err(parser.err)
+    }
+
+    exact := analyze_exact(&parser, root)
+    nullable := ast_is_nullable(&parser, root)
+    anchored := ast_is_anchored_start(&parser, root)
+
+    mut req := extract_best_required_literal(&parser, root)
+    mut has_req := false
+    mut req_r1 := usize(0)
+    mut req_r2 := usize(0)
+    mut req_r1_alpha := false
+    if req.ok && req.bytes.len > 0 {
+        // Only use single-byte required literal if it's fairly rare (freq <= 150) or >= 2 bytes
+        if req.bytes.len >= 2 || (!req.ci && scan.BYTE_FREQ[i32(req.bytes[0])] <= u8(160)) {
+            has_req = true
+            if req.ci {
+                for i in 0..req.bytes.len { req.bytes[i] = scan.ascii_lower(req.bytes[i]) }
+            }
+            (r1, r2) := scan.pick_rare_pair(&req.bytes, req.ci)
+            req_r1 = r1
+            req_r2 = r2
+            req_r1_alpha = req.ci && scan.is_ascii_alpha(req.bytes[i32(r1)])
+        }
+    }
+
+    mut first_cls := CharClass::empty()
+    first_nullable := compute_first_bytes(&parser, root, &mut first_cls)
+    mut first_kind := FIRST_NONE
+    mut fb0 := u8(0)
+    mut fb1 := u8(0)
+    mut fb2 := u8(0)
+    mut first_table: [u8; 256] = [u8(0); 256]
+    if !first_nullable {
+        cnt := first_cls.count()
+        if cnt >= 1 && cnt <= 80 {
+            mut found := 0
+            mut min_b := 256
+            mut max_b := -1
+            for b in 0..256 {
+                if first_cls.contains(u8(b)) {
+                    first_table[b] = u8(1)
+                    if b < min_b { min_b = b }
+                    if b > max_b { max_b = b }
+                    if found == 0 { fb0 = u8(b) }
+                    else if found == 1 { fb1 = u8(b) }
+                    else if found == 2 { fb2 = u8(b) }
+                    found += 1
+                }
+            }
+            if cnt == 1 { first_kind = FIRST_ONE }
+            else if cnt == 2 { first_kind = FIRST_TWO }
+            else if cnt == 3 { first_kind = FIRST_THREE }
+            else if max_b <= 127 && (max_b - min_b + 1) == cnt {
+                // Contiguous ASCII range (e.g. [0-9], [a-z], [A-Z]) -> 32-byte SWAR!
+                first_kind = FIRST_RANGE
+                fb0 = u8(min_b)
+                fb1 = u8(max_b)
+            } else {
+                first_kind = FIRST_TABLE
+            }
+        }
+    }
+
+    mut nc := NfaCompiler::new()
+    match_id := nc.emit(NfaInst { op: INST_MATCH, byte_val: u8(0), a: 0, b: 0 })
+    start_id := nc.compile(&parser, root, match_id)
+
+    compiled := CompiledRegex {
+        insts: move nc.insts,
+        classes: move parser.classes,
+        start: start_id,
+        has_word_boundary: nc.has_word_boundary,
+        has_start_anchor: nc.has_start_anchor,
+        has_end_anchor: nc.has_end_anchor,
+        anchored_start: anchored,
+        can_match_empty: nullable,
+        has_req_literal: has_req,
+        req_literal: move req.bytes,
+        req_literal_ci: req.ci,
+        req_rare1: req_r1,
+        req_rare2: req_r2,
+        req_rare1_alpha: req_r1_alpha,
+        req_has_prev_cls: req.has_prev_cls,
+        req_prev_cls: req.prev_cls,
+        req_has_next_cls: req.has_next_cls,
+        req_next_cls: req.next_cls,
+        first_kind: first_kind,
+        first_b0: fb0,
+        first_b1: fb1,
+        first_b2: fb2,
+        first_table: first_table,
+    }
+    .Ok(CompileOutput { regex: move compiled, exact: move exact })
+}
+
+// --- Per-worker mutable Lazy DFA + Thompson NFA scratch ---
+
+const MAX_DFA_STATES: i32 = 2048
+const DFA_HASH_BUCKETS: i32 = 4096 // power of 2 >= 2 * MAX_DFA_STATES
+
+pub struct RegexScratch {
+    // Lazy DFA state table (1-based state IDs; 0 = uncomputed, -1 = dead)
+    dfa_ready: bool,
+    dfa_disabled: bool,
+    dfa_bol_start: i32,
+    dfa_mid_start: i32,
+    dfa_num_states: i32,
+    dfa_trans: []i32, // size = (dfa_num_states + 1) * 256
+    dfa_flags: []u8, // bit 0: match now, bit 1: match at EOL ($)
+    dfa_set_pool: []i32, // flat sorted NFA state sets
+    dfa_set_off: []i32, // start offset in dfa_set_pool per DFA state
+    dfa_set_len: []i32, // length per DFA state
+    dfa_set_hash: []u64, // hash per DFA state
+    dfa_hash_head: []i32, // bucket -> state id (0 = empty)
+    dfa_hash_next: []i32, // state id -> next state id in bucket
+    mid_nfa_set: []i32, // cached epsilon closure of start with at_bol=false
+
+    // Reusable NFA scratch buffers
+    visited: []i32,
+    gen: i32,
+    stack: []i32,
+    cur_list: []i32,
+    next_list: []i32,
+    // Span-finding thread lists (for -o and --color)
+    cur_starts: []usize,
+    next_starts: []usize,
+}
+
+impl RegexScratch {
+    @thread_safe
+    pub fn new() -> Self {
+        Self {
+            dfa_ready: false,
+            dfa_disabled: false,
+            dfa_bol_start: 0,
+            dfa_mid_start: 0,
+            dfa_num_states: 0,
+            dfa_trans: [],
+            dfa_flags: [],
+            dfa_set_pool: [],
+            dfa_set_off: [],
+            dfa_set_len: [],
+            dfa_set_hash: [],
+            dfa_hash_head: [],
+            dfa_hash_next: [],
+            mid_nfa_set: [],
+            visited: [],
+            gen: 0,
+            stack: [],
+            cur_list: [],
+            next_list: [],
+            cur_starts: [],
+            next_starts: [],
+        }
+    }
+
+    @thread_safe
+    fn ensure_nfa_bufs(&mut self, n_insts: i32) {
+        if self.visited.len < n_insts {
+            self.visited.clear()
+            self.visited.reserve(n_insts)
+            for _ in 0..n_insts { self.visited.push(0) }
+            self.gen = 0
+        }
+    }
+
+    @thread_safe
+    fn reset_dfa(&mut self) {
+        self.dfa_ready = false
+        self.dfa_num_states = 0
+        self.dfa_trans.clear()
+        self.dfa_flags.clear()
+        self.dfa_set_pool.clear()
+        self.dfa_set_off.clear()
+        self.dfa_set_len.clear()
+        self.dfa_set_hash.clear()
+        self.dfa_hash_head.clear()
+        self.dfa_hash_next.clear()
+        self.mid_nfa_set.clear()
+
+        // Reserve state 0 as dummy/uncomputed sentinel
+        self.dfa_trans.reserve(256 * 32)
+        for _ in 0..256 { self.dfa_trans.push(0) }
+        self.dfa_flags.push(u8(0))
+        self.dfa_set_off.push(0)
+        self.dfa_set_len.push(0)
+        self.dfa_set_hash.push(u64(0))
+        self.dfa_hash_next.push(0)
+        self.dfa_hash_head.reserve(DFA_HASH_BUCKETS)
+        for _ in 0..DFA_HASH_BUCKETS { self.dfa_hash_head.push(0) }
+    }
+
+    // Computes epsilon closure of `seeds` into `self.next_list` (sorted).
+    // Returns flags: bit 0 = reached INST_MATCH, bit 1 = can reach INST_MATCH via INST_END.
+    @thread_safe
+    fn eclosure_dfa(&mut self, re: &CompiledRegex, seeds: &[]i32, at_bol: bool) -> u8 {
+        self.ensure_nfa_bufs(re.insts.len)
+        self.gen += 1
+        if self.gen >= 2000000000 {
+            for i in 0..self.visited.len { self.visited[i] = 0 }
+            self.gen = 1
+        }
+        g := self.gen
+        self.stack.clear()
+        self.next_list.clear()
+
+        for s in seeds {
+            if self.visited[s] != g {
+                self.visited[s] = g
+                self.stack.push(s)
+            }
+        }
+
+        mut has_match := false
+        mut has_end_candidate := false
+        while self.stack.len > 0 {
+            id := self.stack.pop()
+            inst := re.insts[id]
+            if inst.op == INST_MATCH {
+                has_match = true
+            } else if inst.op == INST_SPLIT {
+                if self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+                if self.visited[inst.b] != g {
+                    self.visited[inst.b] = g
+                    self.stack.push(inst.b)
+                }
+            } else if inst.op == INST_JUMP {
+                if self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_START {
+                if at_bol && self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_END {
+                has_end_candidate = true
+                // Keep INST_END in state set only for EOL check
+                self.next_list.push(id)
+            } else {
+                // Byte or Class consuming state
+                self.next_list.push(id)
+            }
+        }
+
+        mut flags := if has_match { u8(1) } else { u8(0) }
+        if !has_match && has_end_candidate {
+            // Check if taking INST_END edges reaches INST_MATCH
+            self.gen += 1
+            g2 := self.gen
+            self.stack.clear()
+            for id in &self.next_list {
+                if re.insts[id].op == INST_END {
+                    nxt := re.insts[id].a
+                    if self.visited[nxt] != g2 {
+                        self.visited[nxt] = g2
+                        self.stack.push(nxt)
+                    }
+                }
+            }
+            while self.stack.len > 0 {
+                id := self.stack.pop()
+                inst := re.insts[id]
+                if inst.op == INST_MATCH {
+                    flags = flags.bit_or(u8(2))
+                    break
+                } else if inst.op == INST_SPLIT {
+                    if self.visited[inst.a] != g2 {
+                        self.visited[inst.a] = g2
+                        self.stack.push(inst.a)
+                    }
+                    if self.visited[inst.b] != g2 {
+                        self.visited[inst.b] = g2
+                        self.stack.push(inst.b)
+                    }
+                } else if inst.op == INST_JUMP || inst.op == INST_END {
+                    if self.visited[inst.a] != g2 {
+                        self.visited[inst.a] = g2
+                        self.stack.push(inst.a)
+                    }
+                } else if inst.op == INST_START && at_bol {
+                    if self.visited[inst.a] != g2 {
+                        self.visited[inst.a] = g2
+                        self.stack.push(inst.a)
+                    }
+                }
+            }
+        }
+
+        // Insertion sort next_list (usually small: 1..32 elements)
+        for i in 1..self.next_list.len {
+            key := self.next_list[i]
+            mut j := i - 1
+            while j >= 0 && self.next_list[j] > key {
+                self.next_list[j + 1] = self.next_list[j]
+                j -= 1
+            }
+            self.next_list[j + 1] = key
+        }
+        flags
+    }
+
+    // Interns `self.next_list` with `flags` as a DFA state ID (or -1 if empty & non-matching).
+    @thread_safe
+    fn intern_dfa_state(&mut self, flags: u8) -> i32 {
+        n := self.next_list.len
+        if n == 0 && flags == u8(0) {
+            return -1 // Dead state!
+        }
+
+        mut h: u64 = u64(14695981039346656037).bit_xor(u64(flags).shl(48))
+        for id in &self.next_list {
+            h = h.bit_xor(u64(id).wrapping_add(u64(1))).wrapping_mul(u64(1099511628211))
+        }
+        bucket := i32(h.bit_and(u64(DFA_HASH_BUCKETS - 1)))
+
+        mut cur := self.dfa_hash_head[bucket]
+        while cur > 0 {
+            if self.dfa_set_hash[cur] == h && self.dfa_flags[cur] == flags && self.dfa_set_len[cur] == n {
+                off := self.dfa_set_off[cur]
+                mut same := true
+                for i in 0..n {
+                    if self.dfa_set_pool[off + i] != self.next_list[i] {
+                        same = false
+                        break
+                    }
+                }
+                if same { return cur }
+            }
+            cur = self.dfa_hash_next[cur]
+        }
+
+        if self.dfa_num_states >= MAX_DFA_STATES {
+            return -2 // Overflow signal
+        }
+
+        self.dfa_num_states += 1
+        sid := self.dfa_num_states
+        off := self.dfa_set_pool.len
+        for id in &self.next_list { self.dfa_set_pool.push(id) }
+        self.dfa_set_off.push(off)
+        self.dfa_set_len.push(n)
+        self.dfa_set_hash.push(h)
+        self.dfa_flags.push(flags)
+        self.dfa_hash_next.push(self.dfa_hash_head[bucket])
+        self.dfa_hash_head[bucket] = sid
+
+        // Append 256 zero transition slots for this new state
+        for _ in 0..256 { self.dfa_trans.push(0) }
+        sid
+    }
+
+    @thread_safe
+    fn ensure_dfa_init(&mut self, re: &CompiledRegex) -> bool {
+        if self.dfa_disabled { return false }
+        if self.dfa_ready { return true }
+        self.reset_dfa()
+
+        // Compute mid_nfa_set (unanchored restart set with at_bol = false)
+        seed: [i32; 1] = [re.start]
+        mid_flags := self.eclosure_dfa(re, &seed, false)
+        self.mid_nfa_set.clear()
+        for id in &self.next_list { self.mid_nfa_set.push(id) }
+        self.dfa_mid_start = self.intern_dfa_state(mid_flags)
+
+        // Compute bol_start (with at_bol = true)
+        bol_flags := self.eclosure_dfa(re, &seed, true)
+        self.dfa_bol_start = self.intern_dfa_state(bol_flags)
+        if self.dfa_bol_start == -2 || self.dfa_mid_start == -2 {
+            self.dfa_disabled = true
+            return false
+        }
+        self.dfa_ready = true
+        true
+    }
+
+    @thread_safe
+    fn dfa_step_slow(&mut self, re: &CompiledRegex, state: i32, b: u8) -> i32 {
+        off := self.dfa_set_off[state]
+        n := self.dfa_set_len[state]
+        self.cur_list.clear()
+        for i in 0..n {
+            id := self.dfa_set_pool[off + i]
+            inst := re.insts[id]
+            if inst.op == INST_BYTE {
+                if inst.byte_val == b {
+                    self.cur_list.push(inst.a)
+                }
+            } else if inst.op == INST_CLASS {
+                if re.classes[inst.a].contains(b) {
+                    self.cur_list.push(inst.b)
+                }
+            }
+        }
+        // For unanchored search, any byte transition can also start a fresh match at the next position (at_bol = false)
+        if !re.anchored_start {
+            self.cur_list.push(re.start)
+        }
+        mut seeds := self.cur_list.clone()
+        flags := self.eclosure_dfa(re, &seeds, false)
+        next_sid := self.intern_dfa_state(flags)
+        if next_sid == -2 {
+            self.dfa_disabled = true
+            return -2
+        }
+        self.dfa_trans[state * 256 + i32(b)] = next_sid
+        next_sid
+    }
+
+    // Fast line match check using Lazy DFA (single left-to-right pass over [start..end)).
+    // Falls back seamlessly to Thompson NFA if word boundaries exist or DFA cache overflows.
+    @thread_safe
+    pub fn is_match_line(&mut self, re: &CompiledRegex, base_addr: usize, start: usize, end: usize) -> bool {
+        if re.has_word_boundary || self.dfa_disabled {
+            return self.nfa_is_match_line(re, base_addr, start, end)
+        }
+        if !self.ensure_dfa_init(re) {
+            return self.nfa_is_match_line(re, base_addr, start, end)
+        }
+
+        mut state := self.dfa_bol_start
+        if state < 0 { return false }
+        if self.dfa_flags[state].bit_and(u8(1)) != u8(0) { return true }
+
+        mid_state := self.dfa_mid_start
+        can_skip := !re.anchored_start && re.first_kind != FIRST_NONE && mid_state > 0
+        mut cur := base_addr.wrapping_add(start)
+        end_ptr := base_addr.wrapping_add(end)
+
+        unsafe {
+            mut trans_ptr := addr_of(&self.dfa_trans[0])
+            mut flags_ptr := addr_of(&self.dfa_flags[0])
+            while cur < end_ptr {
+                if can_skip && state == mid_state {
+                    np := skip_to_first_byte(re, base_addr, cur.wrapping_sub(base_addr), end)
+                    if np >= end { break }
+                    cur = base_addr.wrapping_add(np)
+                }
+                b := load_u8(ptr(cur))
+                idx := usize(state.shl(8).bit_or(i32(b)))
+                mut next := trans_ptr.add(idx).read()
+                if next == 0 {
+                    next = self.dfa_step_slow(re, state, b)
+                    if next == -2 {
+                        return self.nfa_is_match_line(re, base_addr, start, end)
+                    }
+                    trans_ptr = addr_of(&self.dfa_trans[0])
+                    flags_ptr = addr_of(&self.dfa_flags[0])
+                }
+                if next < 0 { return false }
+                state = next
+                if flags_ptr.add(usize(state)).read().bit_and(u8(1)) != u8(0) { return true }
+                cur = cur.wrapping_add(usize(1))
+            }
+            return flags_ptr.add(usize(state)).read().bit_and(u8(2)) != u8(0)
+        }
+        false
+    }
+
+    // Whole-buffer Lazy DFA scanner for unanchored, anchor-free regexes (no ^, $, \b, not nullable).
+    // Pointer-direct inner loop (zero bounds checks, zero overflow traps!).
+    @thread_safe
+    pub fn find_end_whole_buf(&mut self, re: &CompiledRegex, base_addr: usize, start: usize, end: usize) -> usize {
+        if !self.ensure_dfa_init(re) {
+            return end
+        }
+        mid_state := self.dfa_mid_start
+        if mid_state < 0 { return end }
+        can_skip := re.first_kind != FIRST_NONE
+        mut state := mid_state
+        mut cur := base_addr.wrapping_add(start)
+        end_ptr := base_addr.wrapping_add(end)
+
+        unsafe {
+            mut trans_ptr := addr_of(&self.dfa_trans[0])
+            mut flags_ptr := addr_of(&self.dfa_flags[0])
+            while cur < end_ptr {
+                if can_skip && state == mid_state {
+                    np := skip_to_first_byte(re, base_addr, cur.wrapping_sub(base_addr), end)
+                    if np >= end { return end }
+                    cur = base_addr.wrapping_add(np)
+                }
+                b := load_u8(ptr(cur))
+                if b == b'\n' {
+                    state = mid_state
+                    cur = cur.wrapping_add(usize(1))
+                    continue
+                }
+                idx := usize(state.shl(8).bit_or(i32(b)))
+                mut next := trans_ptr.add(idx).read()
+                if next == 0 {
+                    next = self.dfa_step_slow(re, state, b)
+                    if next == -2 {
+                        return usize(0).wrapping_sub(usize(1))
+                    }
+                    trans_ptr = addr_of(&self.dfa_trans[0])
+                    flags_ptr = addr_of(&self.dfa_flags[0])
+                }
+                if next < 0 {
+                    state = mid_state
+                } else {
+                    state = next
+                    if flags_ptr.add(usize(state)).read().bit_and(u8(1)) != u8(0) {
+                        return cur.wrapping_sub(base_addr)
+                    }
+                }
+                cur = cur.wrapping_add(usize(1))
+            }
+        }
+        end
+    }
+
+    // --- Thompson NFA line matcher (supports \b, \B, ^, $, linear time O(n*m)) ---
+
+    @thread_safe
+    fn nfa_add_closure(
+        &mut self,
+        re: &CompiledRegex,
+        start_inst: i32,
+        base_addr: usize,
+        line_start: usize,
+        line_end: usize,
+        pos: usize,
+        out_list: &mut []i32,
+        out_starts: &mut []usize,
+        thread_start: usize,
+        track_starts: bool,
+    ) -> bool {
+        g := self.gen
+        if self.visited[start_inst] == g { return false }
+        self.visited[start_inst] = g
+        self.stack.clear()
+        self.stack.push(start_inst)
+
+        mut matched := false
+        while self.stack.len > 0 {
+            id := self.stack.pop()
+            inst := re.insts[id]
+            if inst.op == INST_MATCH {
+                matched = true
+                if track_starts {
+                    out_list.push(id)
+                    out_starts.push(thread_start)
+                }
+            } else if inst.op == INST_SPLIT {
+                // Push b first so a is popped first (leftmost-first priority!)
+                if self.visited[inst.b] != g {
+                    self.visited[inst.b] = g
+                    self.stack.push(inst.b)
+                }
+                if self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_JUMP {
+                if self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_START {
+                if pos == line_start && self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_END {
+                if pos == line_end && self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else if inst.op == INST_WORD || inst.op == INST_NON_WORD {
+                prev_w := pos > line_start && scan.is_word_byte(scan.read_byte_raw(base_addr, pos - usize(1)))
+                next_w := pos < line_end && scan.is_word_byte(scan.read_byte_raw(base_addr, pos))
+                is_wb := prev_w != next_w
+                pass := if inst.op == INST_WORD { is_wb } else { !is_wb }
+                if pass && self.visited[inst.a] != g {
+                    self.visited[inst.a] = g
+                    self.stack.push(inst.a)
+                }
+            } else {
+                out_list.push(id)
+                if track_starts {
+                    out_starts.push(thread_start)
+                }
+            }
+        }
+        matched
+    }
+
+    @thread_safe
+    pub fn nfa_is_match_line(&mut self, re: &CompiledRegex, base_addr: usize, line_start: usize, line_end: usize) -> bool {
+        self.ensure_nfa_bufs(re.insts.len)
+        self.cur_list.clear()
+        self.next_list.clear()
+
+        mut p := line_start
+        while true {
+            // Add fresh start state at `p` (if p == line_start or not anchored)
+            if p == line_start || !re.anchored_start {
+                if p > line_start && self.cur_list.len == 0 && re.first_kind != FIRST_NONE {
+                    np := skip_to_first_byte(re, base_addr, p, line_end)
+                    if np >= line_end { return false }
+                    p = np
+                }
+                self.gen += 1
+                if self.gen >= 2000000000 {
+                    for i in 0..self.visited.len { self.visited[i] = 0 }
+                    self.gen = 1
+                }
+                // Mark existing cur_list states as visited so we don't duplicate
+                for id in &self.cur_list { self.visited[id] = self.gen }
+                mut cur := self.cur_list.clone()
+                mut dummy_s: []usize = []
+                if self.nfa_add_closure(re, re.start, base_addr, line_start, line_end, p, &mut cur, &mut dummy_s, p, false) {
+                    return true
+                }
+                self.cur_list = move cur
+            }
+
+            if p >= line_end || self.cur_list.len == 0 {
+                if p >= line_end { return false }
+                if re.anchored_start { return false }
+                p += usize(1)
+                continue
+            }
+
+            b := scan.read_byte_raw(base_addr, p)
+            p += usize(1)
+            self.gen += 1
+            if self.gen >= 2000000000 {
+                for i in 0..self.visited.len { self.visited[i] = 0 }
+                self.gen = 1
+            }
+            mut nxt: []i32 = []
+            mut dummy_s: []usize = []
+            for i in 0..self.cur_list.len {
+                id := self.cur_list[i]
+                inst := re.insts[id]
+                if inst.op == INST_BYTE {
+                    if inst.byte_val == b {
+                        if self.nfa_add_closure(re, inst.a, base_addr, line_start, line_end, p, &mut nxt, &mut dummy_s, p, false) {
+                            return true
+                        }
+                    }
+                } else if inst.op == INST_CLASS {
+                    if re.classes[inst.a].contains(b) {
+                        if self.nfa_add_closure(re, inst.b, base_addr, line_start, line_end, p, &mut nxt, &mut dummy_s, p, false) {
+                            return true
+                        }
+                    }
+                }
+            }
+            self.cur_list = move nxt
+        }
+        false
+    }
+
+    // Leftmost-longest/first match span finder within [search_start..line_end) on a line [line_start..line_end).
+    // Returns (found, match_start, match_end). Used for -o and --color highlighting.
+    @thread_safe
+    pub fn find_span_in_line(
+        &mut self,
+        re: &CompiledRegex,
+        base_addr: usize,
+        line_start: usize,
+        search_start: usize,
+        line_end: usize,
+    ) -> (bool, usize, usize) {
+        self.ensure_nfa_bufs(re.insts.len)
+        mut cur_l: []i32 = []
+        mut cur_s: []usize = []
+
+        mut found := false
+        mut best_start := usize(0)
+        mut best_end := usize(0)
+        mut p := search_start
+
+        while true {
+            // Only spawn new candidate threads if we haven't found a match yet (leftmost semantics!)
+            if !found && (p == line_start || !re.anchored_start) {
+                if cur_l.len == 0 && re.first_kind != FIRST_NONE && p < line_end {
+                    np := skip_to_first_byte(re, base_addr, p, line_end)
+                    if np >= line_end { break }
+                    p = np
+                }
+                self.gen += 1
+                if self.gen >= 2000000000 {
+                    for i in 0..self.visited.len { self.visited[i] = 0 }
+                    self.gen = 1
+                }
+                for id in &cur_l { self.visited[id] = self.gen }
+                _ := self.nfa_add_closure(re, re.start, base_addr, line_start, line_end, p, &mut cur_l, &mut cur_s, p, true)
+            }
+
+            // Check if any active thread reached INST_MATCH (in priority order)
+            mut next_keep_l: []i32 = []
+            mut next_keep_s: []usize = []
+            for i in 0..cur_l.len {
+                id := cur_l[i]
+                st := cur_s[i]
+                if re.insts[id].op == INST_MATCH {
+                    if !found || st < best_start || (st == best_start && p > best_end) {
+                        found = true
+                        best_start = st
+                        best_end = p
+                    }
+                    // Leftmost-first: drop lower-priority threads with start > best_start
+                    break
+                }
+                if !found || st <= best_start {
+                    next_keep_l.push(id)
+                    next_keep_s.push(st)
+                }
+            }
+            cur_l = move next_keep_l
+            cur_s = move next_keep_s
+
+            if p >= line_end { break }
+            if cur_l.len == 0 {
+                if found || re.anchored_start { break }
+                p += usize(1)
+                continue
+            }
+
+            b := scan.read_byte_raw(base_addr, p)
+            p += usize(1)
+            self.gen += 1
+            if self.gen >= 2000000000 {
+                for i in 0..self.visited.len { self.visited[i] = 0 }
+                self.gen = 1
+            }
+            mut nxt_l: []i32 = []
+            mut nxt_s: []usize = []
+            for i in 0..cur_l.len {
+                id := cur_l[i]
+                st := cur_s[i]
+                inst := re.insts[id]
+                if inst.op == INST_BYTE {
+                    if inst.byte_val == b {
+                        _ := self.nfa_add_closure(re, inst.a, base_addr, line_start, line_end, p, &mut nxt_l, &mut nxt_s, st, true)
+                    }
+                } else if inst.op == INST_CLASS {
+                    if re.classes[inst.a].contains(b) {
+                        _ := self.nfa_add_closure(re, inst.b, base_addr, line_start, line_end, p, &mut nxt_l, &mut nxt_s, st, true)
+                    }
+                }
+            }
+            cur_l = move nxt_l
+            cur_s = move nxt_s
+        }
+        (found, best_start, best_end)
+    }
+}
+
+@inline
+@thread_safe
+pub fn skip_to_first_byte(re: &CompiledRegex, base_addr: usize, start: usize, end: usize) -> usize {
+    if re.first_kind == FIRST_ONE {
+        return scan.find_byte_raw(base_addr, start, end, re.first_b0)
+    }
+    if re.first_kind == FIRST_TWO {
+        return scan.find_any2_raw(base_addr, start, end, re.first_b0, re.first_b1)
+    }
+    if re.first_kind == FIRST_THREE {
+        return scan.find_any3_raw(base_addr, start, end, re.first_b0, re.first_b1, re.first_b2)
+    }
+    if re.first_kind == FIRST_RANGE {
+        return scan.find_range_raw(base_addr, start, end, re.first_b0, re.first_b1)
+    }
+    if re.first_kind == FIRST_TABLE {
+        return scan.find_in_table_raw(base_addr, start, end, &re.first_table)
+    }
+    start
+}

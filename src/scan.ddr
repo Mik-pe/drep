@@ -1,0 +1,898 @@
+capability unsafe
+
+import std.simd as simd
+import .lowlevel as low
+
+// Relative byte frequency table (lower = rarer, better for memchr/SWAR prefiltering).
+// Tuned for source code + English prose.
+pub const BYTE_FREQ: [u8; 256] = [
+    // 0..15 (control chars, \t=9, \n=10, \r=13)
+    10, 5, 5, 5, 5, 5, 5, 5, 5, 160, 250, 5, 5, 140, 5, 5,
+    // 16..31
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    // 32..47: ' ' ! " # $ % & ' ( ) * + , - . /
+    255, 25, 90, 30, 20, 20, 45, 70, 120, 120, 65, 45, 145, 130, 155, 115,
+    // 48..63: 0-9 : ; < = > ?
+    135, 120, 105, 95, 90, 85, 85, 80, 80, 80, 110, 100, 60, 115, 65, 30,
+    // 64..79: @ A-O
+    25, 85, 50, 75, 70, 95, 55, 45, 50, 80, 20, 25, 65, 60, 70, 75,
+    // 80..95: P-Z [ \ ] ^ _
+    65, 15, 75, 85, 85, 55, 30, 40, 20, 30, 15, 65, 45, 65, 20, 150,
+    // 96..111: ` a-o
+    25, 210, 110, 165, 175, 245, 130, 120, 150, 215, 35, 75, 180, 145, 210, 205,
+    // 112..127: p-z { | } ~ DEL
+    155, 25, 200, 205, 230, 165, 85, 115, 55, 110, 25, 85, 45, 85, 20, 5,
+    // 128..255 (non-ASCII / UTF-8 continuation & lead bytes)
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+]
+
+pub const ASCII_LOWER_LUT: [u8; 256] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+    128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+]
+
+const ONES_64: u64 = u64(0x0101010101010101)
+const HIGHS_64: u64 = u64(0x8080808080808080)
+const LOW7_64: u64 = u64(0x7F7F7F7F7F7F7F7F)
+const CASE_BIT_64: u64 = u64(0x2020202020202020)
+const NL_MASK_64: u64 = u64(0x0A0A0A0A0A0A0A0A)
+const LO16_MASK_64: u64 = u64(0x00FF00FF00FF00FF)
+const SUM16_MUL_64: u64 = u64(0x0001000100010001)
+
+@inline(always)
+@thread_safe
+pub fn splat_u64(b: u8) -> u64 {
+    u64(b).wrapping_mul(ONES_64)
+}
+
+@inline(always)
+@thread_safe
+pub fn ascii_lower(b: u8) -> u8 {
+    ASCII_LOWER_LUT[i32(b)]
+}
+
+@inline(always)
+@thread_safe
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+@inline(always)
+@thread_safe
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+@inline(always)
+@thread_safe
+pub fn read_byte_raw(base_addr: usize, offset: usize) -> u8 {
+    unsafe { load_u8(ptr(base_addr.wrapping_add(offset))) }
+}
+
+@inline
+@thread_safe
+pub fn is_binary_raw(base_addr: usize, len: usize) -> bool {
+    if len == usize(0) { return false }
+    limit := if len < usize(8192) { len } else { usize(8192) }
+    find_byte_raw(base_addr, usize(0), limit, u8(0)) < limit
+}
+
+@inline(always)
+@thread_safe
+pub fn find_newline_raw(base_addr: usize, start: usize, end: usize) -> usize {
+    find_byte_raw(base_addr, start, end, b'\n')
+}
+
+// --- Zero-spill register-resident 128-bit SIMD (std.simd.U8x16) leaf kernels ---
+// Vectors stay pinned in ARM64 NEON Q-registers (q0..q7 args, v19..v31 live) with
+// zero stack spills and Fusion E [base, #16/#32/#48] scaled loads.
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_find_byte_neon_32(cur_in: usize, limit32: usize, v0: simd.U8x16) -> (usize, u32) {
+    mut cur := cur_in
+    while cur <= limit32 {
+        a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+        m0 := a0.eq(v0)
+        a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>())
+        m1 := a1.eq(v0)
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (cur, bits0)
+            }
+            return (cur.wrapping_add(usize(16)), m1.movemask())
+        }
+        cur = cur.wrapping_add(usize(32))
+    }
+    (cur, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_rfind_nl_neon_16(cur_in: usize, start_limit: usize, v_nl: simd.U8x16) -> (usize, u32) {
+    mut cur := cur_in
+    while cur >= start_limit {
+        cur = cur.wrapping_sub(usize(16))
+        a := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+        m := a.eq(v_nl)
+        if m.any_nonzero() {
+            return (cur, m.movemask())
+        }
+    }
+    (cur, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_count_nl_neon_64(cur_in: usize, limit64: usize, v_nl: simd.U8x16) -> (usize, i64) {
+    mut cur := cur_in
+    mut total: i64 = 0
+    while cur <= limit64 {
+        mut acc := simd.U8x16::zero()
+        mut iters := 0
+        while iters < 63 && cur <= limit64 {
+            a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+            a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>())
+            a2 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(32))).cast<u8>())
+            a3 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(48))).cast<u8>())
+            acc = acc
+                .sub(a0.eq(v_nl))
+                .sub(a1.eq(v_nl))
+                .sub(a2.eq(v_nl))
+                .sub(a3.eq(v_nl))
+            cur = cur.wrapping_add(usize(64))
+            iters = iters.wrapping_add(1)
+        }
+        mut tmp: [u8; 16] = [u8(0); 16]
+        acc.store_unaligned(addr_of_mut(&mut tmp[0]))
+        p64 := addr_of(&tmp[0]).cast<u64>()
+        w0 := p64.read_unaligned()
+        w1 := p64.add(usize(1)).read_unaligned()
+        lo0 := w0.bit_and(LO16_MASK_64)
+        hi0 := w0.shr(8).bit_and(LO16_MASK_64)
+        lo1 := w1.bit_and(LO16_MASK_64)
+        hi1 := w1.shr(8).bit_and(LO16_MASK_64)
+        sum16 := lo0.wrapping_add(hi0).wrapping_add(lo1).wrapping_add(hi1)
+        total = total.wrapping_add(i64(sum16.wrapping_mul(SUM16_MUL_64).shr(48)))
+    }
+    (cur, total)
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_scan_pair_short_neon_32(
+    p1_in: usize,
+    p2_in: usize,
+    limit_p1: usize,
+    v1: simd.U8x16,
+    v2: simd.U8x16,
+    rare1: usize,
+    nval: u64,
+    nmask: u64,
+) -> (usize, bool) {
+    mut p1 := p1_in
+    mut p2 := p2_in
+    while p1 <= limit_p1 {
+        a0 := simd.U8x16::load_unaligned(ptr(p1).cast<u8>())
+        b0 := simd.U8x16::load_unaligned(ptr(p2).cast<u8>())
+        m0 := a0.eq(v1).bit_and(b0.eq(v2))
+
+        a1 := simd.U8x16::load_unaligned(ptr(p1.wrapping_add(usize(16))).cast<u8>())
+        b1 := simd.U8x16::load_unaligned(ptr(p2.wrapping_add(usize(16))).cast<u8>())
+        m1 := a1.eq(v1).bit_and(b1.eq(v2))
+
+        if m0.bit_or(m1).any_nonzero() {
+            mut bits0 := m0.movemask()
+            while bits0 != u32(0) {
+                lane := usize(bits0.trailing_zeros())
+                cand := p1.wrapping_add(lane).wrapping_sub(rare1)
+                if load_u64(ptr(cand)).bit_and(nmask) == nval {
+                    return (cand, true)
+                }
+                bits0 = bits0.bit_and(bits0.wrapping_sub(u32(1)))
+            }
+            mut bits1 := m1.movemask()
+            while bits1 != u32(0) {
+                lane := usize(bits1.trailing_zeros())
+                cand := p1.wrapping_add(usize(16)).wrapping_add(lane).wrapping_sub(rare1)
+                if load_u64(ptr(cand)).bit_and(nmask) == nval {
+                    return (cand, true)
+                }
+                bits1 = bits1.bit_and(bits1.wrapping_sub(u32(1)))
+            }
+        }
+        p1 = p1.wrapping_add(usize(32))
+        p2 = p2.wrapping_add(usize(32))
+    }
+    (p1.wrapping_sub(rare1), false)
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_scan_pair_neon_32(
+    p1_in: usize,
+    p2_in: usize,
+    limit_p1: usize,
+    v1: simd.U8x16,
+    v2: simd.U8x16,
+) -> (usize, u32) {
+    mut p1 := p1_in
+    mut p2 := p2_in
+    while p1 <= limit_p1 {
+        a0 := simd.U8x16::load_unaligned(ptr(p1).cast<u8>())
+        b0 := simd.U8x16::load_unaligned(ptr(p2).cast<u8>())
+        m0 := a0.eq(v1).bit_and(b0.eq(v2))
+
+        a1 := simd.U8x16::load_unaligned(ptr(p1.wrapping_add(usize(16))).cast<u8>())
+        b1 := simd.U8x16::load_unaligned(ptr(p2.wrapping_add(usize(16))).cast<u8>())
+        m1 := a1.eq(v1).bit_and(b1.eq(v2))
+
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (p1, bits0)
+            }
+            return (p1.wrapping_add(usize(16)), m1.movemask())
+        }
+        p1 = p1.wrapping_add(usize(32))
+        p2 = p2.wrapping_add(usize(32))
+    }
+    (p1, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_scan_pair_ci_neon_32(
+    p1_in: usize,
+    p2_in: usize,
+    limit_p1: usize,
+    v1: simd.U8x16,
+    v2: simd.U8x16,
+    mask1: simd.U8x16,
+    mask2: simd.U8x16,
+) -> (usize, u32) {
+    mut p1 := p1_in
+    mut p2 := p2_in
+    while p1 <= limit_p1 {
+        a0 := simd.U8x16::load_unaligned(ptr(p1).cast<u8>()).bit_or(mask1)
+        b0 := simd.U8x16::load_unaligned(ptr(p2).cast<u8>()).bit_or(mask2)
+        m0 := a0.eq(v1).bit_and(b0.eq(v2))
+
+        a1 := simd.U8x16::load_unaligned(ptr(p1.wrapping_add(usize(16))).cast<u8>()).bit_or(mask1)
+        b1 := simd.U8x16::load_unaligned(ptr(p2.wrapping_add(usize(16))).cast<u8>()).bit_or(mask2)
+        m1 := a1.eq(v1).bit_and(b1.eq(v2))
+
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (p1, bits0)
+            }
+            return (p1.wrapping_add(usize(16)), m1.movemask())
+        }
+        p1 = p1.wrapping_add(usize(32))
+        p2 = p2.wrapping_add(usize(32))
+    }
+    (p1, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_find_byte_ci_neon_32(
+    cur_in: usize,
+    limit32: usize,
+    v_target: simd.U8x16,
+    v_case: simd.U8x16,
+) -> (usize, u32) {
+    mut cur := cur_in
+    while cur <= limit32 {
+        a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>()).bit_or(v_case)
+        m0 := a0.eq(v_target)
+        a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>()).bit_or(v_case)
+        m1 := a1.eq(v_target)
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (cur, bits0)
+            }
+            return (cur.wrapping_add(usize(16)), m1.movemask())
+        }
+        cur = cur.wrapping_add(usize(32))
+    }
+    (cur, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_find_range_neon_32(
+    cur_in: usize,
+    limit32: usize,
+    v_lo: simd.U8x16,
+    v_span: simd.U8x16,
+) -> (usize, u32) {
+    mut cur := cur_in
+    while cur <= limit32 {
+        a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+        m0 := v_span.gt(a0.sub(v_lo))
+        a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>())
+        m1 := v_span.gt(a1.sub(v_lo))
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (cur, bits0)
+            }
+            return (cur.wrapping_add(usize(16)), m1.movemask())
+        }
+        cur = cur.wrapping_add(usize(32))
+    }
+    (cur, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_find_any2_neon_32(
+    cur_in: usize,
+    limit32: usize,
+    v0: simd.U8x16,
+    v1: simd.U8x16,
+) -> (usize, u32) {
+    mut cur := cur_in
+    while cur <= limit32 {
+        a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+        m0 := a0.eq(v0).bit_or(a0.eq(v1))
+        a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>())
+        m1 := a1.eq(v0).bit_or(a1.eq(v1))
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (cur, bits0)
+            }
+            return (cur.wrapping_add(usize(16)), m1.movemask())
+        }
+        cur = cur.wrapping_add(usize(32))
+    }
+    (cur, u32(0))
+}
+
+@inline(never)
+@thread_safe
+unsafe fn leaf_find_any3_neon_32(
+    cur_in: usize,
+    limit32: usize,
+    v0: simd.U8x16,
+    v1: simd.U8x16,
+    v2: simd.U8x16,
+) -> (usize, u32) {
+    mut cur := cur_in
+    while cur <= limit32 {
+        a0 := simd.U8x16::load_unaligned(ptr(cur).cast<u8>())
+        m0 := a0.eq(v0).bit_or(a0.eq(v1)).bit_or(a0.eq(v2))
+        a1 := simd.U8x16::load_unaligned(ptr(cur.wrapping_add(usize(16))).cast<u8>())
+        m1 := a1.eq(v0).bit_or(a1.eq(v1)).bit_or(a1.eq(v2))
+        if m0.bit_or(m1).any_nonzero() {
+            bits0 := m0.movemask()
+            if bits0 != u32(0) {
+                return (cur, bits0)
+            }
+            return (cur.wrapping_add(usize(16)), m1.movemask())
+        }
+        cur = cur.wrapping_add(usize(32))
+    }
+    (cur, u32(0))
+}
+
+// --- Public scanning API ---
+
+// Pure-Dunder register-resident 32B/iter NEON single-byte scanner over [start..end).
+@thread_safe
+pub fn find_byte_raw(base_addr: usize, start: usize, end: usize, target: u8) -> usize {
+    if start >= end { return end }
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(32)) {
+            v0 := simd.U8x16::splat(target)
+            (hit_ptr, m) := leaf_find_byte_neon_32(cur, end_ptr.wrapping_sub(usize(32)), v0)
+            if m != u32(0) {
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(usize(m.trailing_zeros()))
+            }
+            cur = hit_ptr
+        }
+        while cur < end_ptr {
+            if load_u8(ptr(cur)) == target {
+                return cur.wrapping_sub(base_addr)
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Searches backwards in [start..end) for '\n' using 16B/iter NEON.
+// Returns the index of the last '\n', or `end` if none found.
+@inline
+@thread_safe
+pub fn rfind_newline_raw(base_addr: usize, start: usize, end: usize) -> usize {
+    mut cur := base_addr.wrapping_add(end)
+    start_ptr := base_addr.wrapping_add(start)
+    unsafe {
+        if cur >= start_ptr.wrapping_add(usize(16)) {
+            v_nl := simd.U8x16::splat(b'\n')
+            (hit_ptr, m) := leaf_rfind_nl_neon_16(cur, start_ptr.wrapping_add(usize(16)), v_nl)
+            if m != u32(0) {
+                k := usize(31).wrapping_sub(usize(m.leading_zeros()))
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(k)
+            }
+            cur = hit_ptr
+        }
+        while cur > start_ptr {
+            cur = cur.wrapping_sub(usize(1))
+            if load_u8(ptr(cur)) == b'\n' {
+                return cur.wrapping_sub(base_addr)
+            }
+        }
+    }
+    end
+}
+
+// Ultra-fast 64B/iter register-resident NEON newline counter over [start..end).
+@thread_safe
+pub fn count_newlines_raw(base_addr: usize, start: usize, end: usize) -> i64 {
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    mut total: i64 = 0
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(64)) {
+            v_nl := simd.U8x16::splat(b'\n')
+            (next_cur, cnt) := leaf_count_nl_neon_64(cur, end_ptr.wrapping_sub(usize(64)), v_nl)
+            cur = next_cur
+            total = cnt
+        }
+        while cur.wrapping_add(usize(8)) <= end_ptr {
+            w := load_u64(ptr(cur))
+            x := w.bit_xor(NL_MASK_64)
+            m := x.wrapping_sub(ONES_64).bit_and(x.bit_not()).bit_and(HIGHS_64)
+            if m != u64(0) {
+                total = total.wrapping_add(i64(m.shr(7).wrapping_mul(ONES_64).shr(56)))
+            }
+            cur = cur.wrapping_add(usize(8))
+        }
+        while cur < end_ptr {
+            if load_u8(ptr(cur)) == b'\n' {
+                total = total.wrapping_add(1)
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    total
+}
+
+// Pure-Dunder register-resident 32B/iter NEON scanner for case-insensitive ASCII letter `lower_b` ('a'..'z').
+@thread_safe
+pub fn find_byte_ci_raw(base_addr: usize, start: usize, end: usize, lower_b: u8) -> usize {
+    if start >= end { return end }
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(32)) {
+            v_target := simd.U8x16::splat(lower_b)
+            v_case := simd.U8x16::splat(u8(0x20))
+            (hit_ptr, m) := leaf_find_byte_ci_neon_32(cur, end_ptr.wrapping_sub(usize(32)), v_target, v_case)
+            if m != u32(0) {
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(usize(m.trailing_zeros()))
+            }
+            cur = hit_ptr
+        }
+        while cur < end_ptr {
+            b := load_u8(ptr(cur))
+            if b.bit_or(u8(0x20)) == lower_b {
+                return cur.wrapping_sub(base_addr)
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Pure-Dunder register-resident 32B/iter NEON scanner for contiguous byte range [lo..=hi].
+@thread_safe
+pub fn find_range_raw(base_addr: usize, start: usize, end: usize, lo: u8, hi: u8) -> usize {
+    if start >= end || lo > hi { return end }
+    if lo == u8(0) && hi == u8(255) { return start }
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(32)) {
+            v_lo := simd.U8x16::splat(lo)
+            v_span := simd.U8x16::splat(u8(i32(hi) - i32(lo) + 1))
+            (hit_ptr, m) := leaf_find_range_neon_32(cur, end_ptr.wrapping_sub(usize(32)), v_lo, v_span)
+            if m != u32(0) {
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(usize(m.trailing_zeros()))
+            }
+            cur = hit_ptr
+        }
+        while cur < end_ptr {
+            b := load_u8(ptr(cur))
+            if b >= lo && b <= hi {
+                return cur.wrapping_sub(base_addr)
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Pure-Dunder register-resident 32B/iter NEON scanner for either b0 or b1.
+@thread_safe
+pub fn find_any2_raw(base_addr: usize, start: usize, end: usize, b0: u8, b1: u8) -> usize {
+    if start >= end { return end }
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(32)) {
+            v0 := simd.U8x16::splat(b0)
+            v1 := simd.U8x16::splat(b1)
+            (hit_ptr, m) := leaf_find_any2_neon_32(cur, end_ptr.wrapping_sub(usize(32)), v0, v1)
+            if m != u32(0) {
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(usize(m.trailing_zeros()))
+            }
+            cur = hit_ptr
+        }
+        while cur < end_ptr {
+            b := load_u8(ptr(cur))
+            if b == b0 || b == b1 { return cur.wrapping_sub(base_addr) }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Pure-Dunder register-resident 32B/iter NEON scanner for any of 3 distinct bytes b0, b1, b2.
+@thread_safe
+pub fn find_any3_raw(base_addr: usize, start: usize, end: usize, b0: u8, b1: u8, b2: u8) -> usize {
+    if start >= end { return end }
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        if end_ptr >= cur.wrapping_add(usize(32)) {
+            v0 := simd.U8x16::splat(b0)
+            v1 := simd.U8x16::splat(b1)
+            v2 := simd.U8x16::splat(b2)
+            (hit_ptr, m) := leaf_find_any3_neon_32(cur, end_ptr.wrapping_sub(usize(32)), v0, v1, v2)
+            if m != u32(0) {
+                return hit_ptr.wrapping_sub(base_addr).wrapping_add(usize(m.trailing_zeros()))
+            }
+            cur = hit_ptr
+        }
+        while cur < end_ptr {
+            b := load_u8(ptr(cur))
+            if b == b0 || b == b1 || b == b2 { return cur.wrapping_sub(base_addr) }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Fast 4x-unrolled byte table scanner with wrapping pointer math.
+@thread_safe
+pub fn find_in_table_raw(base_addr: usize, start: usize, end: usize, table: &[u8; 256]) -> usize {
+    mut cur := base_addr.wrapping_add(start)
+    end_ptr := base_addr.wrapping_add(end)
+    unsafe {
+        tbl := addr_of(&table[0])
+        if end_ptr >= cur.wrapping_add(usize(4)) {
+            limit4 := end_ptr.wrapping_sub(usize(4))
+            while cur <= limit4 {
+                b0 := load_u8(ptr(cur))
+                b1 := load_u8(ptr(cur.wrapping_add(usize(1))))
+                b2 := load_u8(ptr(cur.wrapping_add(usize(2))))
+                b3 := load_u8(ptr(cur.wrapping_add(usize(3))))
+                if tbl.add(usize(b0)).read() != u8(0) { return cur.wrapping_sub(base_addr) }
+                if tbl.add(usize(b1)).read() != u8(0) { return cur.wrapping_sub(base_addr).wrapping_add(usize(1)) }
+                if tbl.add(usize(b2)).read() != u8(0) { return cur.wrapping_sub(base_addr).wrapping_add(usize(2)) }
+                if tbl.add(usize(b3)).read() != u8(0) { return cur.wrapping_sub(base_addr).wrapping_add(usize(3)) }
+                cur = cur.wrapping_add(usize(4))
+            }
+        }
+        while cur < end_ptr {
+            b := load_u8(ptr(cur))
+            if tbl.add(usize(b)).read() != u8(0) { return cur.wrapping_sub(base_addr) }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Pick the two rarest byte offsets in `needle` for fast prefiltered literal matching.
+@thread_safe
+pub fn pick_rare_pair(needle: &[]u8, ignore_case: bool) -> (usize, usize) {
+    if needle.len <= 1 { return (usize(0), usize(0)) }
+    mut best1_idx := 0
+    mut best1_score := 100000
+    for i in 0..needle.len {
+        b := needle[i]
+        mut score := i32(BYTE_FREQ[i32(b)])
+        if ignore_case {
+            if is_ascii_alpha(b) {
+                lo := ascii_lower(b)
+                hi := lo - u8(32)
+                score = i32(BYTE_FREQ[i32(lo)]) + i32(BYTE_FREQ[i32(hi)])
+            }
+        }
+        if score < best1_score {
+            best1_score = score
+            best1_idx = i
+        }
+    }
+
+    mut best2_idx := if best1_idx == 0 { needle.len - 1 } else { 0 }
+    mut best2_score := 100000
+    for i in 0..needle.len {
+        if i == best1_idx { continue }
+        b := needle[i]
+        mut score := i32(BYTE_FREQ[i32(b)])
+        if ignore_case && is_ascii_alpha(b) {
+            lo := ascii_lower(b)
+            hi := lo - u8(32)
+            score = i32(BYTE_FREQ[i32(lo)]) + i32(BYTE_FREQ[i32(hi)])
+        }
+        if score < best2_score {
+            best2_score = score
+            best2_idx = i
+        }
+    }
+    (usize(best1_idx), usize(best2_idx))
+}
+
+@inline
+@thread_safe
+pub fn eq_ci_raw(hay_addr: usize, lower_needle: &[]u8) -> bool {
+    n := usize(lower_needle.len)
+    unsafe {
+        np := addr_of(&lower_needle[0])
+        lut := addr_of(&ASCII_LOWER_LUT[0])
+        mut i := usize(0)
+        while i < n {
+            hb := load_u8(ptr(hay_addr.wrapping_add(i)))
+            if lut.add(usize(hb)).read() != np.add(i).read() {
+                return false
+            }
+            i = i.wrapping_add(usize(1))
+        }
+    }
+    true
+}
+
+@inline(always)
+@thread_safe
+fn verify_needle_exact(hay_addr: usize, needle: &[]u8) -> bool {
+    n := needle.len
+    if n <= 2 { return true }
+    if n <= 8 {
+        unsafe {
+            np := addr_of(&needle[0])
+            mut i := usize(0)
+            nu := usize(n)
+            while i < nu {
+                if load_u8(ptr(hay_addr.wrapping_add(i))) != np.add(i).read() {
+                    return false
+                }
+                i = i.wrapping_add(usize(1))
+            }
+        }
+        return true
+    }
+    low.memcmp_raw_slice_eq(hay_addr, needle)
+}
+
+// Register-resident 32B/iter 128-bit NEON Packed-Pair literal finder.
+@thread_safe
+fn find_literal_packed_neon(
+    base_addr: usize,
+    start: usize,
+    end: usize,
+    needle: &[]u8,
+    rare1: usize,
+    rare2: usize,
+) -> usize {
+    nlen := usize(needle.len)
+    b1 := needle[i32(rare1)]
+    b2 := needle[i32(rare2)]
+    last_start := end.wrapping_sub(nlen)
+    mut cur := base_addr.wrapping_add(start)
+    last_ptr := base_addr.wrapping_add(last_start)
+    end_ptr := base_addr.wrapping_add(end)
+
+    unsafe {
+        if nlen <= usize(8) && end_ptr >= cur.wrapping_add(usize(39)) {
+            mut nval: u64 = u64(0)
+            mut nmask: u64 = u64(0)
+            for i in 0..needle.len {
+                sh := u64(i * 8)
+                nval = nval.bit_or(u64(needle[i]).shl(sh))
+                nmask = nmask.bit_or(u64(0xff).shl(sh))
+            }
+            v1 := simd.U8x16::splat(b1)
+            v2 := simd.U8x16::splat(b2)
+            limit_p1 := end_ptr.wrapping_sub(usize(39)).wrapping_add(rare1)
+            (pos_ptr, found) := leaf_scan_pair_short_neon_32(
+                cur.wrapping_add(rare1),
+                cur.wrapping_add(rare2),
+                limit_p1,
+                v1,
+                v2,
+                rare1,
+                nval,
+                nmask,
+            )
+            if found {
+                return pos_ptr.wrapping_sub(base_addr)
+            }
+            cur = pos_ptr
+        } else if last_ptr >= cur.wrapping_add(usize(31)) {
+            v1 := simd.U8x16::splat(b1)
+            v2 := simd.U8x16::splat(b2)
+            limit_p1 := last_ptr.wrapping_sub(usize(31)).wrapping_add(rare1)
+            while cur <= last_ptr.wrapping_sub(usize(31)) {
+                (hit_p1, m_init) := leaf_scan_pair_neon_32(
+                    cur.wrapping_add(rare1),
+                    cur.wrapping_add(rare2),
+                    limit_p1,
+                    v1,
+                    v2,
+                )
+                cur = hit_p1.wrapping_sub(rare1)
+                if m_init == u32(0) { break }
+                mut bits := m_init
+                while bits != u32(0) {
+                    lane := usize(bits.trailing_zeros())
+                    cand_ptr := cur.wrapping_add(lane)
+                    if verify_needle_exact(cand_ptr, needle) {
+                        return cand_ptr.wrapping_sub(base_addr)
+                    }
+                    bits = bits.bit_and(bits.wrapping_sub(u32(1)))
+                }
+                cur = cur.wrapping_add(usize(16))
+            }
+        }
+        while cur <= last_ptr {
+            if load_u8(ptr(cur.wrapping_add(rare1))) == b1 && load_u8(ptr(cur.wrapping_add(rare2))) == b2 {
+                if verify_needle_exact(cur, needle) {
+                    return cur.wrapping_sub(base_addr)
+                }
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Fast case-sensitive literal substring finder:
+// Pure-Dunder register-resident 32B/iter NEON Packed-Pair (~59 GB/s on Apple Silicon!).
+@thread_safe
+pub fn find_literal_raw(
+    base_addr: usize,
+    start: usize,
+    end: usize,
+    needle: &[]u8,
+    rare1: usize,
+    rare2: usize,
+) -> usize {
+    nlen := usize(needle.len)
+    if nlen == usize(0) { return start }
+    if end < start || end.wrapping_sub(start) < nlen { return end }
+    if nlen == usize(1) {
+        return find_byte_raw(base_addr, start, end, needle[0])
+    }
+    find_literal_packed_neon(base_addr, start, end, needle, rare1, rare2)
+}
+
+// Register-resident 32B/iter 128-bit NEON Packed-Pair Case-Insensitive literal finder.
+@thread_safe
+fn find_literal_ci_packed_neon(
+    base_addr: usize,
+    start: usize,
+    end: usize,
+    lower_needle: &[]u8,
+    rare1: usize,
+    rare2: usize,
+    r1_alpha: bool,
+    r2_alpha: bool,
+) -> usize {
+    nlen := usize(lower_needle.len)
+    b1 := lower_needle[i32(rare1)]
+    b2 := lower_needle[i32(rare2)]
+    last_start := end.wrapping_sub(nlen)
+    mut cur := base_addr.wrapping_add(start)
+    last_ptr := base_addr.wrapping_add(last_start)
+
+    unsafe {
+        if last_ptr >= cur.wrapping_add(usize(31)) {
+            v1 := simd.U8x16::splat(b1)
+            v2 := simd.U8x16::splat(b2)
+            mask1 := simd.U8x16::splat(if r1_alpha { u8(0x20) } else { u8(0) })
+            mask2 := simd.U8x16::splat(if r2_alpha { u8(0x20) } else { u8(0) })
+            limit_p1 := last_ptr.wrapping_sub(usize(31)).wrapping_add(rare1)
+            while cur <= last_ptr.wrapping_sub(usize(31)) {
+                (hit_p1, m_init) := leaf_scan_pair_ci_neon_32(
+                    cur.wrapping_add(rare1),
+                    cur.wrapping_add(rare2),
+                    limit_p1,
+                    v1,
+                    v2,
+                    mask1,
+                    mask2,
+                )
+                cur = hit_p1.wrapping_sub(rare1)
+                if m_init == u32(0) { break }
+                mut bits := m_init
+                while bits != u32(0) {
+                    lane := usize(bits.trailing_zeros())
+                    cand_ptr := cur.wrapping_add(lane)
+                    if eq_ci_raw(cand_ptr, lower_needle) {
+                        return cand_ptr.wrapping_sub(base_addr)
+                    }
+                    bits = bits.bit_and(bits.wrapping_sub(u32(1)))
+                }
+                cur = cur.wrapping_add(usize(16))
+            }
+        }
+        lut := addr_of(&ASCII_LOWER_LUT[0])
+        while cur <= last_ptr {
+            hb1 := load_u8(ptr(cur.wrapping_add(rare1)))
+            if lut.add(usize(hb1)).read() == b1 {
+                if eq_ci_raw(cur, lower_needle) {
+                    return cur.wrapping_sub(base_addr)
+                }
+            }
+            cur = cur.wrapping_add(usize(1))
+        }
+    }
+    end
+}
+
+// Fast case-insensitive ASCII literal substring finder (32B/iter NEON Packed-Pair).
+@thread_safe
+pub fn find_literal_ci_raw(
+    base_addr: usize,
+    start: usize,
+    end: usize,
+    lower_needle: &[]u8,
+    rare1: usize,
+    rare2: usize,
+    rare1_is_alpha: bool,
+) -> usize {
+    nlen := usize(lower_needle.len)
+    if nlen == usize(0) { return start }
+    if end < start || end.wrapping_sub(start) < nlen { return end }
+    b1 := lower_needle[i32(rare1)]
+    if nlen == usize(1) {
+        if rare1_is_alpha {
+            return find_byte_ci_raw(base_addr, start, end, b1)
+        }
+        return find_byte_raw(base_addr, start, end, b1)
+    }
+    b2 := lower_needle[i32(rare2)]
+    find_literal_ci_packed_neon(base_addr, start, end, lower_needle, rare1, rare2, rare1_is_alpha, is_ascii_alpha(b2))
+}

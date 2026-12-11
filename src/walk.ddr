@@ -1,0 +1,351 @@
+capability unsafe, filesystem, stdio
+
+import std.sync as sync
+import std.thread as thread
+import .config as cfg
+import .lowlevel as low
+import .matcher as mat
+import .regex as re
+import .search as search
+
+struct WorkQueue {
+    dirs: []string,
+    files: []string,
+    active_workers: i32,
+    waiters: i32,
+    done: bool,
+}
+
+struct SharedCtx {
+    config: cfg.Config,
+    matcher: mat.Matcher,
+    queue: sync.Mutex<WorkQueue>,
+    cv: sync.Condvar,
+    out_lock: sync.Mutex<i32>,
+    any_matched: sync.AtomicBool,
+    stop_early: sync.AtomicBool,
+}
+
+enum WorkItem {
+    Dir(string),
+    Files([]string),
+    Done,
+}
+
+@thread_safe
+fn flush_worker_out(ctx: &SharedCtx, out: &mut []u8) {
+    if out.len == 0 { return }
+    guard := ctx.out_lock.lock()
+    _ := low.write_all_fd(1, &out)
+    out.clear()
+    guard.unlock()
+}
+
+@thread_safe
+fn pop_work(ctx: &SharedCtx, n_workers: i32) -> WorkItem {
+    mut guard := ctx.queue.lock()
+    while true {
+        if ctx.stop_early.load() {
+            guard.get_mut().done = true
+            ctx.cv.notify_all()
+            return .Done
+        }
+        if guard.get().files.len > 0 {
+            avail := guard.get().files.len
+            mut take := 8
+            if avail < take { take = avail }
+            if avail <= n_workers && take > 1 { take = 1 }
+            mut batch: []string = []
+            batch.reserve(take)
+            for _ in 0..take {
+                batch.push(guard.get_mut().files.pop())
+            }
+            return .Files(move batch)
+        }
+        if guard.get().dirs.len > 0 {
+            d := guard.get_mut().dirs.pop()
+            return .Dir(move d)
+        }
+        if guard.get().done {
+            return .Done
+        }
+        guard.get_mut().active_workers -= 1
+        if guard.get().active_workers <= 0 {
+            guard.get_mut().done = true
+            ctx.cv.notify_all()
+            return .Done
+        }
+        guard.get_mut().waiters += 1
+        while !guard.get().done && guard.get().dirs.len == 0 && guard.get().files.len == 0 && !ctx.stop_early.load() {
+            ctx.cv.wait<WorkQueue>(&mut guard)
+        }
+        guard.get_mut().waiters -= 1
+        if guard.get().done || ctx.stop_early.load() {
+            guard.get_mut().done = true
+            ctx.cv.notify_all()
+            return .Done
+        }
+        guard.get_mut().active_workers += 1
+    }
+    .Done
+}
+
+@thread_safe
+fn search_file_list(
+    ctx: &SharedCtx,
+    files: &[]string,
+    scratch: &mut re.RegexScratch,
+    read_buf: &mut []u8,
+    cpath_buf: &mut []u8,
+    out: &mut []u8,
+) {
+    for i in 0..files.len {
+        if ctx.stop_early.load() { return }
+        fpath := files[i].as_str()
+        match search.search_file(
+            fpath,
+            &ctx.config,
+            &ctx.matcher,
+            scratch,
+            &mut read_buf,
+            &mut cpath_buf,
+            &mut out,
+            false,
+        ) {
+            .Ok(res) => {
+                file_hit := if ctx.config.files_without_match {
+                    !res.binary_skipped && !res.matched
+                } else {
+                    res.matched
+                }
+                if file_hit {
+                    ctx.any_matched.store(true)
+                    if ctx.config.quiet {
+                        ctx.stop_early.store(true)
+                        ctx.cv.notify_all()
+                        return
+                    }
+                }
+                if out.len >= 32768 {
+                    flush_worker_out(ctx, &mut out)
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn worker_loop(n_workers: i32, ctx: &SharedCtx) {
+    mut scratch := re.RegexScratch::new()
+    mut read_buf: []u8 = []
+    read_buf.reserve(262144)
+    mut cpath_buf: []u8 = []
+    cpath_buf.reserve(4096)
+    mut join_buf: []u8 = []
+    join_buf.reserve(4096)
+    mut out: []u8 = []
+    out.reserve(65536)
+    mut local_dirs: []string = []
+    mut local_files: []string = []
+
+    while true {
+        item := pop_work(ctx, n_workers)
+        match move item {
+            .Done => { break },
+            .Files(batch) => {
+                search_file_list(ctx, &batch, &mut scratch, &mut read_buf, &mut cpath_buf, &mut out)
+            },
+            .Dir(dir_path) => {
+                local_dirs.clear()
+                local_files.clear()
+                _ := low.read_dir_fast(
+                    dir_path.as_str(),
+                    &mut local_dirs,
+                    &mut local_files,
+                    &mut cpath_buf,
+                    &mut join_buf,
+                    ctx.config.hidden,
+                    ctx.config.follow_symlinks,
+                )
+
+                // Share discovered subdirectories and excess files with other workers
+                mut spill_files := 0
+                if local_files.len > 12 {
+                    spill_files = local_files.len / 2
+                }
+                if local_dirs.len > 0 || spill_files > 0 {
+                    mut guard := ctx.queue.lock()
+                    for d in move local_dirs {
+                        guard.get_mut().dirs.push(move d)
+                    }
+                    local_dirs = []
+                    for _ in 0..spill_files {
+                        guard.get_mut().files.push(local_files.pop())
+                    }
+                    if guard.get().waiters > 0 {
+                        ctx.cv.notify_all()
+                    }
+                }
+                // Immediately search remaining local files in this worker (hot cache, zero lock!)
+                if local_files.len > 0 {
+                    search_file_list(ctx, &local_files, &mut scratch, &mut read_buf, &mut cpath_buf, &mut out)
+                }
+            },
+        }
+        if out.len >= 32768 {
+            flush_worker_out(ctx, &mut out)
+        }
+    }
+    flush_worker_out(ctx, &mut out)
+}
+
+fn run_single_threaded(
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    move initial_dirs: []string,
+    move initial_files: []string,
+) -> bool {
+    mut scratch := re.RegexScratch::new()
+    mut read_buf: []u8 = []
+    read_buf.reserve(262144)
+    mut cpath_buf: []u8 = []
+    cpath_buf.reserve(4096)
+    mut join_buf: []u8 = []
+    join_buf.reserve(4096)
+    mut out: []u8 = []
+    out.reserve(65536)
+
+    mut any_matched := false
+    single_file_mode := initial_dirs.len == 0 && initial_files.len == 1
+
+    for i in 0..initial_files.len {
+        fpath := initial_files[i].as_str()
+        match search.search_file(
+            fpath,
+            config,
+            matcher,
+            &mut scratch,
+            &mut read_buf,
+            &mut cpath_buf,
+            &mut out,
+            single_file_mode,
+        ) {
+            .Ok(res) => {
+                file_hit := if config.files_without_match {
+                    !res.binary_skipped && !res.matched
+                } else {
+                    res.matched
+                }
+                if file_hit {
+                    any_matched = true
+                    if config.quiet { return true }
+                }
+                if out.len >= 65536 {
+                    _ := low.write_all_fd(1, &out)
+                    out.clear()
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    mut dir_stack := move initial_dirs
+    mut sub_dirs: []string = []
+    mut sub_files: []string = []
+
+    while dir_stack.len > 0 {
+        dir_path := dir_stack.pop()
+        sub_dirs.clear()
+        sub_files.clear()
+        _ := low.read_dir_fast(
+            dir_path.as_str(),
+            &mut sub_dirs,
+            &mut sub_files,
+            &mut cpath_buf,
+            &mut join_buf,
+            config.hidden,
+            config.follow_symlinks,
+        )
+        for d in move sub_dirs { dir_stack.push(move d) }
+        sub_dirs = []
+
+        for i in 0..sub_files.len {
+            fpath := sub_files[i].as_str()
+            match search.search_file(
+                fpath,
+                config,
+                matcher,
+                &mut scratch,
+                &mut read_buf,
+                &mut cpath_buf,
+                &mut out,
+                false,
+            ) {
+                .Ok(res) => {
+                    file_hit := if config.files_without_match {
+                        !res.binary_skipped && !res.matched
+                    } else {
+                        res.matched
+                    }
+                    if file_hit {
+                        any_matched = true
+                        if config.quiet { return true }
+                    }
+                    if out.len >= 65536 {
+                        _ := low.write_all_fd(1, &out)
+                        out.clear()
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+
+    if out.len > 0 {
+        _ := low.write_all_fd(1, &out)
+    }
+    any_matched
+}
+
+pub fn run_search(
+    move config: cfg.Config,
+    move matcher: mat.Matcher,
+    move initial_dirs: []string,
+    move initial_files: []string,
+) -> bool {
+    mut n_workers := config.threads
+    if n_workers <= 0 {
+        cpus := i32(thread.available_parallelism())
+        n_workers = if cpus > 16 { 16 } else if cpus < 1 { 1 } else { cpus }
+    }
+    if n_workers > 16 { n_workers = 16 }
+
+    // Single-file or single-threaded fast path (zero thread spawn overhead!)
+    if n_workers == 1 || (initial_dirs.len == 0 && initial_files.len <= 2) {
+        return run_single_threaded(&config, &matcher, move initial_dirs, move initial_files)
+    }
+
+    ctx := SharedCtx {
+        config: move config,
+        matcher: move matcher,
+        queue: sync.Mutex<WorkQueue>::new(WorkQueue {
+            dirs: move initial_dirs,
+            files: move initial_files,
+            active_workers: n_workers,
+            waiters: 0,
+            done: false,
+        }),
+        cv: sync.Condvar::new(),
+        out_lock: sync.Mutex<i32>::new(0),
+        any_matched: sync.AtomicBool::new(false),
+        stop_early: sync.AtomicBool::new(false),
+    }
+
+    task scope pool(n_workers, shared ctx) with(filesystem, stdio) {
+        for _ in 0..n_workers {
+            pool.spawn(worker_loop, n_workers)
+        }
+    }
+
+    ctx.any_matched.load()
+}

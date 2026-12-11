@@ -1,0 +1,383 @@
+capability filesystem, stdio
+
+import std.parse as parse
+import std.text.view as tv
+import sys
+import .config as cfg
+import .lowlevel as low
+import .matcher as mat
+import .regex as re
+import .search as search
+import .walk as walk
+
+const DREP_VERSION: string = "drep 0.1.0 (written in Dunder 2.5.0)"
+
+const HELP_TEXT: string = """
+drep — Dunder grep (written 100% in Dunder)
+
+Usage:
+  drep [OPTIONS] PATTERN [PATH ...]
+  drep [OPTIONS] -e PATTERN ... [PATH ...]
+
+Pattern options:
+  -e, --regexp PATTERN        Add pattern to search for (can be repeated)
+  -F, --fixed-strings         Treat pattern(s) as literal strings
+  -i, --ignore-case           Case-insensitive search
+  -S, --smart-case            Case-insensitive if pattern is all lowercase
+  -w, --word-regexp           Match whole words only
+  -x, --line-regexp           Match whole lines only
+  -v, --invert-match          Select non-matching lines
+
+Output options:
+  -n, --line-number           Show 1-based line numbers
+  -N, --no-line-number        Suppress line numbers
+  -H, --with-filename         Always print filename prefix
+  -h, --no-filename           Never print filename prefix
+  -c, --count                 Print count of matching lines per file
+  -l, --files-with-matches    Print only names of files with matches
+      --files-without-match   Print only names of files without matches
+  -o, --only-matching         Print only matched parts of matching lines
+  -q, --quiet                 Suppress output; exit 0 immediately on match
+  -m, --max-count NUM         Stop after NUM matching lines per file
+      --color WHEN            Color output: auto, always, never (default: auto)
+
+Search & traversal options:
+  -r, -R, --recursive         Search directories recursively
+  -., --hidden                Search hidden files and directories
+      --no-ignore             Do not skip ignored files (accepted for rg parity)
+  -L, --follow                Follow symbolic links
+  -a, --text                  Search binary files as text
+  -j, --threads NUM           Number of worker threads (default: auto)
+
+Misc:
+      --help                  Show this help message
+  -V, --version               Show version information
+"""
+
+fn parse_positive_i64(s: &str, flag: &str) -> Result<i64, string> {
+    res := parse.integer(s.clone())
+    if !res.ok || res.value < 0 {
+        return .Err(f"invalid integer for {flag}: '{s}'")
+    }
+    .Ok(res.value)
+}
+
+fn parse_color_mode(val: &str) -> Result<cfg.ColorMode, string> {
+    if val == "never" { return .Ok(.Never) }
+    if val == "always" { return .Ok(.Always) }
+    if val == "auto" { return .Ok(.Auto) }
+    .Err(f"invalid --color value '{val}' (expected auto, always, or never)")
+}
+
+pub fn parse_args(args: &[]string) -> Result<cfg.Config, string> {
+    mut config := cfg.Config::default_config()
+    mut pos_args: []string = []
+    mut after_dd := false
+    mut i := 0
+
+    while i < args.len {
+        arg := args[i].as_str()
+        if after_dd {
+            pos_args.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if arg == "-" || arg.len == 0 || arg[0] != b'-' {
+            pos_args.push(args[i].clone())
+            i += 1
+            continue
+        }
+
+        // Long options (--...)
+        if arg.len >= 2 && arg[1] == b'-' {
+            if arg == "--help" { config.show_help = true; return .Ok(config) }
+            if arg == "--version" { config.show_version = true; return .Ok(config) }
+            if arg == "--fixed-strings" { config.fixed_strings = true; i += 1; continue }
+            if arg == "--ignore-case" { config.ignore_case = true; i += 1; continue }
+            if arg == "--smart-case" { config.smart_case = true; i += 1; continue }
+            if arg == "--word-regexp" { config.word_regexp = true; i += 1; continue }
+            if arg == "--line-regexp" { config.line_regexp = true; i += 1; continue }
+            if arg == "--invert-match" { config.invert_match = true; i += 1; continue }
+            if arg == "--line-number" { config.line_number = true; config.no_line_number = false; i += 1; continue }
+            if arg == "--no-line-number" { config.no_line_number = true; config.line_number = false; i += 1; continue }
+            if arg == "--with-filename" { config.with_filename = 1; i += 1; continue }
+            if arg == "--no-filename" { config.with_filename = -1; i += 1; continue }
+            if arg == "--count" { config.count_only = true; i += 1; continue }
+            if arg == "--files-with-matches" { config.files_with_matches = true; i += 1; continue }
+            if arg == "--files-without-match" { config.files_without_match = true; i += 1; continue }
+            if arg == "--only-matching" { config.only_matching = true; i += 1; continue }
+            if arg == "--quiet" || arg == "--silent" { config.quiet = true; i += 1; continue }
+            if arg == "--recursive" { config.recursive = true; i += 1; continue }
+            if arg == "--hidden" { config.hidden = true; i += 1; continue }
+            if arg == "--no-ignore" || arg == "--no-ignore-vcs" || arg == "--no-ignore-dot" {
+                config.no_ignore = true
+                i += 1
+                continue
+            }
+            if arg == "--follow" { config.follow_symlinks = true; i += 1; continue }
+            if arg == "--text" { config.search_binary = true; i += 1; continue }
+
+            if arg == "--regexp" {
+                if i + 1 >= args.len { return .Err("--regexp requires a value") }
+                config.patterns.push(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if tv.starts_with(arg, "--regexp=") {
+                config.patterns.push((&arg[9..arg.len]).clone())
+                i += 1
+                continue
+            }
+            if arg == "--max-count" {
+                if i + 1 >= args.len { return .Err("--max-count requires a value") }
+                config.max_count = parse_positive_i64(args[i + 1].as_str(), "--max-count")?
+                i += 2
+                continue
+            }
+            if tv.starts_with(arg, "--max-count=") {
+                config.max_count = parse_positive_i64(&arg[12..arg.len], "--max-count")?
+                i += 1
+                continue
+            }
+            if arg == "--threads" {
+                if i + 1 >= args.len { return .Err("--threads requires a value") }
+                t := parse_positive_i64(args[i + 1].as_str(), "--threads")?
+                config.threads = i32(t)
+                i += 2
+                continue
+            }
+            if tv.starts_with(arg, "--threads=") {
+                t := parse_positive_i64(&arg[10..arg.len], "--threads")?
+                config.threads = i32(t)
+                i += 1
+                continue
+            }
+            if arg == "--color" {
+                if i + 1 >= args.len { return .Err("--color requires a value") }
+                config.color = parse_color_mode(args[i + 1].as_str())?
+                i += 2
+                continue
+            }
+            if tv.starts_with(arg, "--color=") {
+                config.color = parse_color_mode(&arg[8..arg.len])?
+                i += 1
+                continue
+            }
+            return .Err(f"unknown option: {arg}")
+        }
+
+        // Short options (-rni, -ePAT, -j4, etc.)
+        mut j := 1
+        while j < arg.len {
+            ch := arg[j]
+            if ch == b'F' { config.fixed_strings = true }
+            else if ch == b'i' { config.ignore_case = true }
+            else if ch == b'S' { config.smart_case = true }
+            else if ch == b'w' { config.word_regexp = true }
+            else if ch == b'x' { config.line_regexp = true }
+            else if ch == b'v' { config.invert_match = true }
+            else if ch == b'n' { config.line_number = true; config.no_line_number = false }
+            else if ch == b'N' { config.no_line_number = true; config.line_number = false }
+            else if ch == b'H' { config.with_filename = 1 }
+            else if ch == b'h' { config.with_filename = -1 }
+            else if ch == b'c' { config.count_only = true }
+            else if ch == b'l' { config.files_with_matches = true }
+            else if ch == b'o' { config.only_matching = true }
+            else if ch == b'q' { config.quiet = true }
+            else if ch == b'r' || ch == b'R' { config.recursive = true }
+            else if ch == b'.' { config.hidden = true }
+            else if ch == b'u' { config.no_ignore = true; config.hidden = true }
+            else if ch == b'L' { config.follow_symlinks = true }
+            else if ch == b'a' { config.search_binary = true }
+            else if ch == b'E' {/* ERE is already the default */ }
+            else if ch == b'V' { config.show_version = true; return .Ok(config) }
+            else if ch == b'e' {
+                if j + 1 < arg.len {
+                    config.patterns.push((&arg[(j + 1)..arg.len]).clone())
+                    break
+                }
+                if i + 1 >= args.len { return .Err("-e requires a pattern") }
+                i += 1
+                config.patterns.push(args[i].clone())
+                break
+            }
+            else if ch == b'm' {
+                if j + 1 < arg.len {
+                    config.max_count = parse_positive_i64(&arg[(j + 1)..arg.len], "-m")?
+                    break
+                }
+                if i + 1 >= args.len { return .Err("-m requires a number") }
+                i += 1
+                config.max_count = parse_positive_i64(args[i].as_str(), "-m")?
+                break
+            }
+            else if ch == b'j' {
+                if j + 1 < arg.len {
+                    t := parse_positive_i64(&arg[(j + 1)..arg.len], "-j")?
+                    config.threads = i32(t)
+                    break
+                }
+                if i + 1 >= args.len { return .Err("-j requires a number") }
+                i += 1
+                t := parse_positive_i64(args[i].as_str(), "-j")?
+                config.threads = i32(t)
+                break
+            }
+            else {
+                return .Err(f"unknown option: -{&arg[j..(j + 1)]}")
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // First positional arg is pattern if no -e was given
+    if config.patterns.len == 0 {
+        if pos_args.len == 0 {
+            return .Err("missing pattern (try --help)")
+        }
+        config.patterns.push(pos_args[0].clone())
+        for k in 1..pos_args.len {
+            config.paths.push(pos_args[k].clone())
+        }
+    } else {
+        config.paths = move pos_args
+    }
+
+    .Ok(config)
+}
+
+pub fn main() -> i32 {
+    argc := sys.arg_count()
+    mut args: []string = []
+    args.reserve(if argc > 1 { argc - 1 } else { 0 })
+    for i in 1..argc {
+        args.push(sys.arg(i))
+    }
+
+    mut config := match parse_args(&args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            _ := sys.eprint(f"drep: {msg}")
+            return 2
+        },
+    }
+
+    if config.show_help {
+        print(HELP_TEXT)
+        return 0
+    }
+    if config.show_version {
+        print(DREP_VERSION)
+        return 0
+    }
+
+    matcher := match mat.compile_matcher(&config) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            _ := sys.eprint(f"drep: regex error: {msg}")
+            return 2
+        },
+    }
+
+    is_tty := low.stdout_is_tty()
+    config.use_color = match config.color {
+        .Always => true,
+        .Never => false,
+        .Auto => is_tty,
+    }
+    config.show_line_number = if config.line_number {
+        true
+    } else if config.no_line_number {
+        false
+    } else {
+        is_tty
+    }
+
+    // No paths given: search stdin if piped, or "." recursively if stdin is a TTY
+    mut read_stdin := false
+    if config.paths.len == 0 {
+        if !low.stdin_is_tty() {
+            read_stdin = true
+        } else {
+            config.paths.push(".")
+            config.recursive = true
+        }
+    }
+
+    if read_stdin {
+        config.show_filename = config.with_filename == 1
+        mut scratch := re.RegexScratch::new()
+        mut out: []u8 = []
+        out.reserve(65536)
+        res := search.search_stream_fd(0, "(standard input)", &config, &matcher, &mut scratch, &mut out)
+        if out.len > 0 {
+            _ := low.write_all_fd(1, &out)
+        }
+        code := if res.matched { 0 } else { 1 }
+        return code
+    }
+
+    // Classify CLI paths into files, directories, and stdin ('-')
+    mut initial_dirs: []string = []
+    mut initial_files: []string = []
+    mut has_stdin := false
+    mut had_error := false
+    mut cpath_buf: []u8 = []
+    cpath_buf.reserve(4096)
+
+    for i in 0..config.paths.len {
+        p := config.paths[i].as_str()
+        if p == "-" {
+            has_stdin = true
+            continue
+        }
+        st := low.stat_path(p, &mut cpath_buf)
+        if !st.ok {
+            _ := sys.eprint(f"drep: {p}: no such file or directory")
+            had_error = true
+            continue
+        }
+        if st.kind == low.FILE_KIND_DIR {
+            initial_dirs.push(config.paths[i].clone())
+        } else {
+            initial_files.push(config.paths[i].clone())
+        }
+    }
+
+    total_inputs := initial_dirs.len + initial_files.len + (if has_stdin { 1 } else { 0 })
+    config.show_filename = if config.with_filename == 1 {
+        true
+    } else if config.with_filename == -1 {
+        false
+    } else {
+        initial_dirs.len > 0 || total_inputs > 1 || config.recursive
+    }
+
+    mut any_matched := false
+    if has_stdin {
+        mut scratch := re.RegexScratch::new()
+        mut out: []u8 = []
+        out.reserve(65536)
+        res := search.search_stream_fd(0, "(standard input)", &config, &matcher, &mut scratch, &mut out)
+        if out.len > 0 {
+            _ := low.write_all_fd(1, &out)
+        }
+        if res.matched { any_matched = true }
+    }
+
+    if initial_dirs.len > 0 || initial_files.len > 0 {
+        if walk.run_search(move config, move matcher, move initial_dirs, move initial_files) {
+            any_matched = true
+        }
+    }
+
+    if any_matched { return 0 }
+    if had_error { return 2 }
+    1
+}

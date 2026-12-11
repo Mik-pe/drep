@@ -1,0 +1,75 @@
+// drep configuration & CLI options
+
+pub enum ColorMode {
+    Never = 0,
+    Always = 1,
+    Auto = 2,
+}
+
+pub struct Config {
+    patterns: []string,
+    paths: []string,
+    fixed_strings: bool,
+    ignore_case: bool,
+    smart_case: bool,
+    word_regexp: bool,
+    line_regexp: bool,
+    invert_match: bool,
+    line_number: bool,
+    no_line_number: bool,
+    with_filename: i32,
+    count_only: bool,
+    files_with_matches: bool,
+    files_without_match: bool,
+    only_matching: bool,
+    quiet: bool,
+    max_count: i64,
+    recursive: bool,
+    hidden: bool,
+    no_ignore: bool,
+    follow_symlinks: bool,
+    search_binary: bool,
+    threads: i32,
+    color: ColorMode,
+    use_color: bool,
+    show_filename: bool,
+    show_line_number: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+impl Config {
+    pub fn default_config() -> Self {
+        Self {
+            patterns: [],
+            paths: [],
+            fixed_strings: false,
+            ignore_case: false,
+            smart_case: false,
+            word_regexp: false,
+            line_regexp: false,
+            invert_match: false,
+            line_number: false,
+            no_line_number: false,
+            with_filename: 0,
+            count_only: false,
+            files_with_matches: false,
+            files_without_match: false,
+            only_matching: false,
+            quiet: false,
+            max_count: -1,
+            recursive: false,
+            hidden: false,
+            no_ignore: false,
+            follow_symlinks: false,
+            search_binary: false,
+            threads: 0,
+            color: .Auto,
+            use_color: false,
+            show_filename: false,
+            show_line_number: false,
+            show_help: false,
+            show_version: false,
+        }
+    }
+}

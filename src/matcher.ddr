@@ -1,0 +1,583 @@
+capability unsafe
+
+import .config as cfg
+import .lowlevel as low
+import .regex as re
+import .scan as scan
+
+pub const MATCH_EMPTY_ALL: i32 = 0
+pub const MATCH_LITERAL: i32 = 1
+pub const MATCH_LITERAL_CI: i32 = 2
+pub const MATCH_MULTI_LITERAL: i32 = 3
+pub const MATCH_REGEX: i32 = 4
+
+// Immutable compiled Matcher — completely Sendable + Sync!
+pub struct Matcher {
+    kind: i32,
+    word_regexp: bool,
+    line_regexp: bool,
+    ignore_case: bool,
+
+    // Single literal data (MATCH_LITERAL / MATCH_LITERAL_CI)
+    needle: []u8,
+    rare1: usize,
+    rare2: usize,
+    rare1_alpha: bool,
+
+    // Multi-literal data (MATCH_MULTI_LITERAL)
+    multi_lits: [][]u8,
+    multi_min_len: usize,
+    multi_first_kind: i32,
+    multi_b0: u8,
+    multi_b1: u8,
+    multi_b2: u8,
+    multi_first_table: [u8; 256],
+    // First-byte bucketed linked list (256 buckets, -1 = end)
+    multi_bucket_head: [i32; 256],
+    multi_bucket_next: []i32,
+
+    // Compiled regex (MATCH_REGEX)
+    compiled_re: re.CompiledRegex,
+    can_whole_buf_dfa: bool,
+}
+
+fn dummy_compiled_regex() -> re.CompiledRegex {
+    re.CompiledRegex {
+        insts: [],
+        classes: [],
+        start: 0,
+        has_word_boundary: false,
+        has_start_anchor: false,
+        has_end_anchor: false,
+        anchored_start: false,
+        can_match_empty: false,
+        has_req_literal: false,
+        req_literal: [],
+        req_literal_ci: false,
+        req_rare1: usize(0),
+        req_rare2: usize(0),
+        req_rare1_alpha: false,
+        req_has_prev_cls: false,
+        req_prev_cls: re.CharClass::empty(),
+        req_has_next_cls: false,
+        req_next_cls: re.CharClass::empty(),
+        first_kind: re.FIRST_NONE,
+        first_b0: u8(0),
+        first_b1: u8(0),
+        first_b2: u8(0),
+        first_table: [u8(0); 256],
+    }
+}
+
+fn build_literal_matcher(
+    move lit_bytes: []u8,
+    ci: bool,
+    word_regexp: bool,
+    line_regexp: bool,
+) -> Matcher {
+    if lit_bytes.len == 0 {
+        return Matcher {
+            kind: MATCH_EMPTY_ALL,
+            word_regexp: word_regexp,
+            line_regexp: line_regexp,
+            ignore_case: ci,
+            needle: [],
+            rare1: usize(0),
+            rare2: usize(0),
+            rare1_alpha: false,
+            multi_lits: [],
+            multi_min_len: usize(0),
+            multi_first_kind: re.FIRST_NONE,
+            multi_b0: u8(0),
+            multi_b1: u8(0),
+            multi_b2: u8(0),
+            multi_first_table: [u8(0); 256],
+            multi_bucket_head: [-1; 256],
+            multi_bucket_next: [],
+            compiled_re: dummy_compiled_regex(),
+            can_whole_buf_dfa: false,
+        }
+    }
+    mut needle := move lit_bytes
+    if ci {
+        for i in 0..needle.len {
+            needle[i] = scan.ascii_lower(needle[i])
+        }
+    }
+    (r1, r2) := scan.pick_rare_pair(&needle, ci)
+    r1_alpha := ci && scan.is_ascii_alpha(needle[i32(r1)])
+    Matcher {
+        kind: if ci { MATCH_LITERAL_CI } else { MATCH_LITERAL },
+        word_regexp: word_regexp,
+        line_regexp: line_regexp,
+        ignore_case: ci,
+        needle: move needle,
+        rare1: r1,
+        rare2: r2,
+        rare1_alpha: r1_alpha,
+        multi_lits: [],
+        multi_min_len: usize(0),
+        multi_first_kind: re.FIRST_NONE,
+        multi_b0: u8(0),
+        multi_b1: u8(0),
+        multi_b2: u8(0),
+        multi_first_table: [u8(0); 256],
+        multi_bucket_head: [-1; 256],
+        multi_bucket_next: [],
+        compiled_re: dummy_compiled_regex(),
+        can_whole_buf_dfa: false,
+    }
+}
+
+fn build_multi_literal_matcher(
+    move raw_lits: [][]u8,
+    ci: bool,
+    word_regexp: bool,
+    line_regexp: bool,
+) -> Matcher {
+    mut lits := move raw_lits
+    mut min_len := usize(1000000000)
+    mut first_table: [u8; 256] = [u8(0); 256]
+    mut bucket_head: [i32; 256] = [-1; 256]
+    mut bucket_next: []i32 = []
+
+    for i in 0..lits.len {
+        if ci {
+            for k in 0..lits[i].len {
+                lits[i][k] = scan.ascii_lower(lits[i][k])
+            }
+        }
+        if usize(lits[i].len) < min_len { min_len = usize(lits[i].len) }
+        fb := lits[i][0]
+        first_table[i32(fb)] = u8(1)
+        if ci && scan.is_ascii_alpha(fb) {
+            first_table[i32(fb - u8(32))] = u8(1)
+        }
+        // Bucket by lowercased first byte (when ci) or exact first byte
+        bucket_next.push(bucket_head[i32(fb)])
+        bucket_head[i32(fb)] = i
+    }
+
+    mut distinct := 0
+    mut b0 := u8(0)
+    mut b1 := u8(0)
+    mut b2 := u8(0)
+    for c in 0..256 {
+        if first_table[c] != u8(0) {
+            if distinct == 0 { b0 = u8(c) }
+            else if distinct == 1 { b1 = u8(c) }
+            else if distinct == 2 { b2 = u8(c) }
+            distinct += 1
+        }
+    }
+    first_kind := if distinct == 1 {
+        re.FIRST_ONE
+    } else if distinct == 2 {
+        re.FIRST_TWO
+    } else if distinct == 3 {
+        re.FIRST_THREE
+    } else {
+        re.FIRST_TABLE
+    }
+
+    Matcher {
+        kind: MATCH_MULTI_LITERAL,
+        word_regexp: word_regexp,
+        line_regexp: line_regexp,
+        ignore_case: ci,
+        needle: [],
+        rare1: usize(0),
+        rare2: usize(0),
+        rare1_alpha: false,
+        multi_lits: move lits,
+        multi_min_len: min_len,
+        multi_first_kind: first_kind,
+        multi_b0: b0,
+        multi_b1: b1,
+        multi_b2: b2,
+        multi_first_table: first_table,
+        multi_bucket_head: bucket_head,
+        multi_bucket_next: move bucket_next,
+        compiled_re: dummy_compiled_regex(),
+        can_whole_buf_dfa: false,
+    }
+}
+
+fn has_uppercase_ascii(s: &str) -> bool {
+    for b in s.bytes() {
+        if b >= b'A' && b <= b'Z' { return true }
+    }
+    false
+}
+
+pub fn compile_matcher(config: &cfg.Config) -> Result<Matcher, string> {
+    if config.patterns.len == 0 {
+        return .Err("missing search pattern")
+    }
+
+    mut ci := config.ignore_case
+    if !ci && config.smart_case {
+        mut any_upper := false
+        for p in &config.patterns {
+            if has_uppercase_ascii(p.as_str()) {
+                any_upper = true
+                break
+            }
+        }
+        if !any_upper { ci = true }
+    }
+
+    if config.fixed_strings {
+        if config.patterns.len == 1 {
+            mut lit: []u8 = []
+            for b in config.patterns[0].bytes() { lit.push(b) }
+            return .Ok(build_literal_matcher(move lit, ci, config.word_regexp, config.line_regexp))
+        }
+        mut lits: [][]u8 = []
+        for p in &config.patterns {
+            if p.len == 0 {
+                return .Ok(build_literal_matcher([], ci, config.word_regexp, config.line_regexp))
+            }
+            mut buf: []u8 = []
+            for b in p.bytes() { buf.push(b) }
+            lits.push(move buf)
+        }
+        return .Ok(build_multi_literal_matcher(move lits, ci, config.word_regexp, config.line_regexp))
+    }
+
+    // Build combined regex string
+    mut combined := if config.patterns.len == 1 {
+        config.patterns[0].clone()
+    } else {
+        mut s := "(?:" + config.patterns[0] + ")"
+        for i in 1..config.patterns.len {
+            s = s + "|(?:" + config.patterns[i] + ")"
+        }
+        s
+    }
+
+    // First try compiling without -w/-x wrappers to see if it's an exact literal / multi-literal!
+    raw_out := re.compile(combined.as_str(), ci)?
+    if raw_out.exact.is_exact_literal {
+        return .Ok(build_literal_matcher(
+            move raw_out.exact.exact_bytes,
+            raw_out.exact.exact_ci,
+            config.word_regexp,
+            config.line_regexp,
+            ))
+    }
+    if raw_out.exact.is_exact_multi {
+        return .Ok(build_multi_literal_matcher(
+            move raw_out.exact.multi_literals,
+            raw_out.exact.multi_ci,
+            config.word_regexp,
+            config.line_regexp,
+            ))
+    }
+
+    // If -w or -x is set on a true regex, wrap and recompile
+    final_re := if config.line_regexp {
+        wrapped := "^(?:" + combined + ")$"
+        re.compile(wrapped.as_str(), ci)?.regex
+    } else if config.word_regexp {
+        wrapped := "\\b(?:" + combined + ")\\b"
+        re.compile(wrapped.as_str(), ci)?.regex
+    } else {
+        raw_out.regex
+    }
+
+    whole_buf_ok := !final_re.has_word_boundary &&
+        !final_re.has_start_anchor &&
+        !final_re.has_end_anchor &&
+        !final_re.can_match_empty
+
+    .Ok(Matcher {
+        kind: MATCH_REGEX,
+        word_regexp: config.word_regexp,
+        line_regexp: config.line_regexp,
+        ignore_case: ci,
+        needle: [],
+        rare1: usize(0),
+        rare2: usize(0),
+        rare1_alpha: false,
+        multi_lits: [],
+        multi_min_len: usize(0),
+        multi_first_kind: re.FIRST_NONE,
+        multi_b0: u8(0),
+        multi_b1: u8(0),
+        multi_b2: u8(0),
+        multi_first_table: [u8(0); 256],
+        multi_bucket_head: [-1; 256],
+        multi_bucket_next: [],
+        compiled_re: move final_re,
+        can_whole_buf_dfa: whole_buf_ok,
+    })
+}
+
+@inline(always)
+@thread_safe
+pub fn check_word_bounds_raw(
+    base_addr: usize,
+    buf_start: usize,
+    buf_end: usize,
+    m_start: usize,
+    m_end: usize,
+) -> bool {
+    if m_start > buf_start {
+        prev := scan.read_byte_raw(base_addr, m_start - usize(1))
+        if scan.is_word_byte(prev) { return false }
+    }
+    if m_end < buf_end {
+        next := scan.read_byte_raw(base_addr, m_end)
+        if scan.is_word_byte(next) { return false }
+    }
+    true
+}
+
+// Fast multi-literal search in [start..end).
+// Returns (found, match_start, match_end).
+@thread_safe
+pub fn find_multi_literal_raw(
+    m: &Matcher,
+    base_addr: usize,
+    start: usize,
+    end: usize,
+) -> (bool, usize, usize) {
+    if end < start || end - start < m.multi_min_len {
+        return (false, end, end)
+    }
+    limit := end - m.multi_min_len + usize(1)
+    mut p := start
+    while p < limit {
+        np := if m.multi_first_kind == re.FIRST_ONE {
+            scan.find_byte_raw(base_addr, p, limit, m.multi_b0)
+        } else if m.multi_first_kind == re.FIRST_TWO {
+            scan.find_any2_raw(base_addr, p, limit, m.multi_b0, m.multi_b1)
+        } else if m.multi_first_kind == re.FIRST_THREE {
+            scan.find_any3_raw(base_addr, p, limit, m.multi_b0, m.multi_b1, m.multi_b2)
+        } else {
+            scan.find_in_table_raw(base_addr, p, limit, &m.multi_first_table)
+        }
+        if np >= limit { return (false, end, end) }
+
+        raw_b := scan.read_byte_raw(base_addr, np)
+        bucket_key := if m.ignore_case { scan.ascii_lower(raw_b) } else { raw_b }
+        mut idx := m.multi_bucket_head[i32(bucket_key)]
+        rem := end - np
+        while idx >= 0 {
+            lit := &m.multi_lits[idx]
+            llen := usize(lit.len)
+            if llen <= rem {
+                ok := if m.ignore_case {
+                    scan.eq_ci_raw(base_addr + np, lit)
+                } else {
+                    low.memcmp_raw_slice_eq(base_addr + np, lit)
+                }
+                if ok {
+                    return (true, np, np + llen)
+                }
+            }
+            idx = m.multi_bucket_next[idx]
+        }
+        p = np + usize(1)
+    }
+    (false, end, end)
+}
+
+// Check if a single line [line_start..line_end) matches `m`.
+@thread_safe
+pub fn is_match_line(
+    m: &Matcher,
+    scratch: &mut re.RegexScratch,
+    base_addr: usize,
+    line_start: usize,
+    line_end: usize,
+) -> bool {
+    if m.kind == MATCH_EMPTY_ALL {
+        if m.line_regexp { return line_start == line_end }
+        return true
+    }
+
+    if m.kind == MATCH_LITERAL {
+        nlen := usize(m.needle.len)
+        if m.line_regexp {
+            if line_end - line_start != nlen { return false }
+            return low.memcmp_raw_slice_eq(base_addr + line_start, &m.needle)
+        }
+        mut cur := line_start
+        while cur + nlen <= line_end {
+            hit := scan.find_literal_raw(base_addr, cur, line_end, &m.needle, m.rare1, m.rare2)
+            if hit >= line_end { return false }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, hit, hit + nlen) {
+                return true
+            }
+            cur = hit + usize(1)
+        }
+        return false
+    }
+
+    if m.kind == MATCH_LITERAL_CI {
+        nlen := usize(m.needle.len)
+        if m.line_regexp {
+            if line_end - line_start != nlen { return false }
+            return scan.eq_ci_raw(base_addr + line_start, &m.needle)
+        }
+        mut cur := line_start
+        while cur + nlen <= line_end {
+            hit := scan.find_literal_ci_raw(base_addr, cur, line_end, &m.needle, m.rare1, m.rare2, m.rare1_alpha)
+            if hit >= line_end { return false }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, hit, hit + nlen) {
+                return true
+            }
+            cur = hit + usize(1)
+        }
+        return false
+    }
+
+    if m.kind == MATCH_MULTI_LITERAL {
+        if m.line_regexp {
+            llen := line_end - line_start
+            for i in 0..m.multi_lits.len {
+                lit := &m.multi_lits[i]
+                if usize(lit.len) == llen {
+                    ok := if m.ignore_case {
+                        scan.eq_ci_raw(base_addr + line_start, lit)
+                    } else {
+                        low.memcmp_raw_slice_eq(base_addr + line_start, lit)
+                    }
+                    if ok { return true }
+                }
+            }
+            return false
+        }
+        mut cur := line_start
+        while cur < line_end {
+            (ok, ms, me) := find_multi_literal_raw(m, base_addr, cur, line_end)
+            if !ok { return false }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, ms, me) {
+                return true
+            }
+            cur = ms + usize(1)
+        }
+        return false
+    }
+
+    // MATCH_REGEX
+    if m.compiled_re.has_req_literal {
+        // Quick required-literal filter on the line first
+        hit := if m.compiled_re.req_literal_ci {
+            scan.find_literal_ci_raw(
+                base_addr,
+                line_start,
+                line_end,
+                &m.compiled_re.req_literal,
+                m.compiled_re.req_rare1,
+                m.compiled_re.req_rare2,
+                m.compiled_re.req_rare1_alpha,
+            )
+        } else {
+            scan.find_literal_raw(
+                base_addr,
+                line_start,
+                line_end,
+                &m.compiled_re.req_literal,
+                m.compiled_re.req_rare1,
+                m.compiled_re.req_rare2,
+            )
+        }
+        if hit >= line_end { return false }
+    }
+    scratch.is_match_line(&m.compiled_re, base_addr, line_start, line_end)
+}
+
+// Find next match span (found, start, end) within [search_start..line_end) of line [line_start..line_end).
+// Used for -o (only-matching) and --color highlighting.
+@thread_safe
+pub fn find_next_span_in_line(
+    m: &Matcher,
+    scratch: &mut re.RegexScratch,
+    base_addr: usize,
+    line_start: usize,
+    search_start: usize,
+    line_end: usize,
+) -> (bool, usize, usize) {
+    if m.kind == MATCH_EMPTY_ALL {
+        if search_start == line_start {
+            return (true, line_start, line_start)
+        }
+        return (false, line_end, line_end)
+    }
+
+    if m.kind == MATCH_LITERAL {
+        nlen := usize(m.needle.len)
+        if m.line_regexp {
+            if search_start != line_start || line_end - line_start != nlen { return (false, line_end, line_end) }
+            if low.memcmp_raw_slice_eq(base_addr + line_start, &m.needle) {
+                return (true, line_start, line_end)
+            }
+            return (false, line_end, line_end)
+        }
+        mut cur := search_start
+        while cur + nlen <= line_end {
+            hit := scan.find_literal_raw(base_addr, cur, line_end, &m.needle, m.rare1, m.rare2)
+            if hit >= line_end { return (false, line_end, line_end) }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, hit, hit + nlen) {
+                return (true, hit, hit + nlen)
+            }
+            cur = hit + usize(1)
+        }
+        return (false, line_end, line_end)
+    }
+
+    if m.kind == MATCH_LITERAL_CI {
+        nlen := usize(m.needle.len)
+        if m.line_regexp {
+            if search_start != line_start || line_end - line_start != nlen { return (false, line_end, line_end) }
+            if scan.eq_ci_raw(base_addr + line_start, &m.needle) {
+                return (true, line_start, line_end)
+            }
+            return (false, line_end, line_end)
+        }
+        mut cur := search_start
+        while cur + nlen <= line_end {
+            hit := scan.find_literal_ci_raw(base_addr, cur, line_end, &m.needle, m.rare1, m.rare2, m.rare1_alpha)
+            if hit >= line_end { return (false, line_end, line_end) }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, hit, hit + nlen) {
+                return (true, hit, hit + nlen)
+            }
+            cur = hit + usize(1)
+        }
+        return (false, line_end, line_end)
+    }
+
+    if m.kind == MATCH_MULTI_LITERAL {
+        if m.line_regexp {
+            if search_start != line_start { return (false, line_end, line_end) }
+            llen := line_end - line_start
+            for i in 0..m.multi_lits.len {
+                lit := &m.multi_lits[i]
+                if usize(lit.len) == llen {
+                    ok := if m.ignore_case {
+                        scan.eq_ci_raw(base_addr + line_start, lit)
+                    } else {
+                        low.memcmp_raw_slice_eq(base_addr + line_start, lit)
+                    }
+                    if ok { return (true, line_start, line_end) }
+                }
+            }
+            return (false, line_end, line_end)
+        }
+        mut cur := search_start
+        while cur < line_end {
+            (ok, ms, me) := find_multi_literal_raw(m, base_addr, cur, line_end)
+            if !ok { return (false, line_end, line_end) }
+            if !m.word_regexp || check_word_bounds_raw(base_addr, line_start, line_end, ms, me) {
+                return (true, ms, me)
+            }
+            cur = ms + usize(1)
+        }
+        return (false, line_end, line_end)
+    }
+
+    scratch.find_span_in_line(&m.compiled_re, base_addr, line_start, search_start, line_end)
+}

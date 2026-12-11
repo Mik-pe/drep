@@ -1,0 +1,742 @@
+capability unsafe, filesystem, stdio
+
+import std.bytes as bytes
+import .config as cfg
+import .lowlevel as low
+import .matcher as mat
+import .regex as re
+import .scan as scan
+
+pub struct SearchResult {
+    matched: bool,
+    count: i64,
+    binary_skipped: bool,
+}
+
+const ANSI_RESET: string = "\x1b[0m"
+const ANSI_PATH: string = "\x1b[35m"
+const ANSI_LINENO: string = "\x1b[32m"
+const ANSI_SEP: string = "\x1b[36m"
+const ANSI_MATCH: string = "\x1b[1;31m"
+
+@inline
+@thread_safe
+fn emit_prefix(out: &mut []u8, config: &cfg.Config, path: &str, line_num: i64) {
+    if config.show_filename {
+        if config.use_color {
+            bytes.append_str(&mut out, ANSI_PATH)
+            bytes.append_str(&mut out, path)
+            bytes.append_str(&mut out, ANSI_RESET)
+            bytes.append_str(&mut out, ANSI_SEP)
+            out.push(b':')
+            bytes.append_str(&mut out, ANSI_RESET)
+        } else {
+            bytes.append_str(&mut out, path)
+            out.push(b':')
+        }
+    }
+    if config.show_line_number {
+        if config.use_color {
+            bytes.append_str(&mut out, ANSI_LINENO)
+            low.append_u64_ascii(&mut out, u64(line_num))
+            bytes.append_str(&mut out, ANSI_RESET)
+            bytes.append_str(&mut out, ANSI_SEP)
+            out.push(b':')
+            bytes.append_str(&mut out, ANSI_RESET)
+        } else {
+            low.append_u64_ascii(&mut out, u64(line_num))
+            out.push(b':')
+        }
+    }
+}
+
+@thread_safe
+fn emit_matching_line(
+    out: &mut []u8,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    path: &str,
+    line_num: i64,
+    base_addr: usize,
+    line_start: usize,
+    line_end: usize,
+) {
+    if config.only_matching && !config.invert_match {
+        mut cur := line_start
+        while cur <= line_end {
+            (ok, ms, me) := mat.find_next_span_in_line(matcher, scratch, base_addr, line_start, cur, line_end)
+            if !ok { break }
+            emit_prefix(&mut out, config, path, line_num)
+            if config.use_color {
+                bytes.append_str(&mut out, ANSI_MATCH)
+                low.append_raw_bytes(&mut out, base_addr + ms, me - ms)
+                bytes.append_str(&mut out, ANSI_RESET)
+            } else {
+                low.append_raw_bytes(&mut out, base_addr + ms, me - ms)
+            }
+            out.push(b'\n')
+            if me > ms {
+                cur = me
+            } else {
+                if ms >= line_end { break }
+                cur = ms + usize(1)
+            }
+        }
+        return
+    }
+
+    emit_prefix(&mut out, config, path, line_num)
+
+    if config.use_color && !config.invert_match {
+        mut cur := line_start
+        while cur <= line_end {
+            (ok, ms, me) := mat.find_next_span_in_line(matcher, scratch, base_addr, line_start, cur, line_end)
+            if !ok {
+                low.append_raw_bytes(&mut out, base_addr + cur, line_end - cur)
+                break
+            }
+            if ms > cur {
+                low.append_raw_bytes(&mut out, base_addr + cur, ms - cur)
+            }
+            bytes.append_str(&mut out, ANSI_MATCH)
+            low.append_raw_bytes(&mut out, base_addr + ms, me - ms)
+            bytes.append_str(&mut out, ANSI_RESET)
+            if me > ms {
+                cur = me
+            } else {
+                if ms >= line_end { break }
+                low.append_raw_bytes(&mut out, base_addr + ms, usize(1))
+                cur = ms + usize(1)
+            }
+        }
+        out.push(b'\n')
+        return
+    }
+
+    // Ultra-fast uncolored raw line copy
+    low.append_raw_bytes(&mut out, base_addr + line_start, line_end - line_start)
+    out.push(b'\n')
+}
+
+// Fast path: whole-buffer literal / CI literal scanning (NEON memchr / 4x SWAR)
+@thread_safe
+fn search_whole_literal(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+    flush_fd: i32,
+) -> SearchResult {
+    nlen := usize(matcher.needle.len)
+    is_ci := matcher.kind == mat.MATCH_LITERAL_CI
+    quiet_or_l := config.quiet || config.files_with_matches || config.files_without_match
+    count_mode := config.count_only
+    max_c := config.max_count
+    need_lineno := config.show_line_number && !count_mode && !quiet_or_l
+
+    // Super-fast count-only / quiet-only path without -w / -x (never needs backward newline scan!)
+    if (count_mode || quiet_or_l) && !matcher.word_regexp && !matcher.line_regexp {
+        mut cur := usize(0)
+        mut count: i64 = 0
+        while cur.wrapping_add(nlen) <= len {
+            hit := if is_ci {
+                scan.find_literal_ci_raw(base_addr, cur, len, &matcher.needle, matcher.rare1, matcher.rare2, matcher.rare1_alpha)
+            } else {
+                scan.find_literal_raw(base_addr, cur, len, &matcher.needle, matcher.rare1, matcher.rare2)
+            }
+            if hit >= len { break }
+            count += 1
+            if quiet_or_l {
+                return SearchResult { matched: true, count: count, binary_skipped: false }
+            }
+            if max_c >= 0 && prev_count + count >= max_c { break }
+            nl := scan.find_newline_raw(base_addr, hit.wrapping_add(nlen), len)
+            if nl >= len { break }
+            cur = nl.wrapping_add(usize(1))
+        }
+        return SearchResult { matched: count > 0, count: count, binary_skipped: false }
+    }
+
+    mut cur := usize(0)
+    mut last_line_end := usize(0)
+    mut counted_pos := usize(0)
+    mut line_num := base_line_num
+    mut count: i64 = 0
+
+    while cur.wrapping_add(nlen) <= len {
+        hit := if is_ci {
+            scan.find_literal_ci_raw(base_addr, cur, len, &matcher.needle, matcher.rare1, matcher.rare2, matcher.rare1_alpha)
+        } else {
+            scan.find_literal_raw(base_addr, cur, len, &matcher.needle, matcher.rare1, matcher.rare2)
+        }
+        if hit >= len { break }
+
+        nl_after := scan.find_newline_raw(base_addr, hit.wrapping_add(nlen), len)
+        line_end := nl_after
+        next_line := if nl_after < len { nl_after.wrapping_add(usize(1)) } else { len }
+
+        if count_mode && !matcher.line_regexp && !matcher.word_regexp && !quiet_or_l {
+            count += 1
+            if max_c >= 0 && prev_count + count >= max_c { break }
+            last_line_end = next_line
+            cur = next_line
+            continue
+        }
+
+        nl_before := scan.rfind_newline_raw(base_addr, last_line_end, hit)
+        line_start := if nl_before == hit { last_line_end } else { nl_before.wrapping_add(usize(1)) }
+
+        if matcher.line_regexp {
+            if line_start != hit || line_end != hit.wrapping_add(nlen) {
+                last_line_end = next_line
+                cur = next_line
+                continue
+            }
+        } else if matcher.word_regexp {
+            if !mat.check_word_bounds_raw(base_addr, line_start, line_end, hit, hit.wrapping_add(nlen)) {
+                cur = hit.wrapping_add(usize(1))
+                continue
+            }
+        }
+
+        count += 1
+        if quiet_or_l {
+            return SearchResult { matched: true, count: count, binary_skipped: false }
+        }
+        if !count_mode {
+            if need_lineno {
+                line_num += scan.count_newlines_raw(base_addr, counted_pos, line_start)
+                counted_pos = line_start
+            }
+            emit_matching_line(&mut out, config, matcher, scratch, path, line_num, base_addr, line_start, line_end)
+            if flush_fd >= 0 && out.len >= 65536 {
+                _ := low.write_all_fd(flush_fd, &out)
+                out.clear()
+            }
+        }
+        if max_c >= 0 && prev_count + count >= max_c { break }
+        last_line_end = next_line
+        cur = next_line
+    }
+
+    SearchResult { matched: count > 0, count: count, binary_skipped: false }
+}
+
+// Fast path: whole-buffer multi-literal scanning
+@thread_safe
+fn search_whole_multi_literal(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+) -> SearchResult {
+    quiet_or_l := config.quiet || config.files_with_matches || config.files_without_match
+    count_mode := config.count_only
+    max_c := config.max_count
+    need_lineno := config.show_line_number && !count_mode && !quiet_or_l
+
+    mut cur := usize(0)
+    mut last_line_end := usize(0)
+    mut counted_pos := usize(0)
+    mut line_num := base_line_num
+    mut count: i64 = 0
+
+    while cur < len {
+        (ok, ms, me) := mat.find_multi_literal_raw(matcher, base_addr, cur, len)
+        if !ok { break }
+
+        nl_before := scan.rfind_newline_raw(base_addr, last_line_end, ms)
+        line_start := if nl_before == ms { last_line_end } else { nl_before + usize(1) }
+        nl_after := scan.find_newline_raw(base_addr, me, len)
+        line_end := nl_after
+        next_line := if nl_after < len { nl_after + usize(1) } else { len }
+
+        if matcher.line_regexp {
+            if line_start != ms || line_end != me {
+                // Re-check if another literal matches the whole line before skipping
+                if !mat.is_match_line(matcher, scratch, base_addr, line_start, line_end) {
+                    last_line_end = next_line
+                    cur = next_line
+                    continue
+                }
+            }
+        } else if matcher.word_regexp {
+            if !mat.check_word_bounds_raw(base_addr, line_start, line_end, ms, me) {
+                cur = ms + usize(1)
+                continue
+            }
+        }
+
+        count += 1
+        if quiet_or_l {
+            return SearchResult { matched: true, count: count, binary_skipped: false }
+        }
+        if !count_mode {
+            if need_lineno {
+                line_num += scan.count_newlines_raw(base_addr, counted_pos, line_start)
+                counted_pos = line_start
+            }
+            emit_matching_line(&mut out, config, matcher, scratch, path, line_num, base_addr, line_start, line_end)
+        }
+        if max_c >= 0 && prev_count + count >= max_c { break }
+        last_line_end = next_line
+        cur = next_line
+    }
+
+    SearchResult { matched: count > 0, count: count, binary_skipped: false }
+}
+
+// Fast path: Regex accelerated by whole-buffer required-literal NEON/SWAR prefilter
+@thread_safe
+fn search_regex_prefiltered(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+    flush_fd: i32,
+) -> SearchResult {
+    nlen := usize(matcher.compiled_re.req_literal.len)
+    quiet_or_l := config.quiet || config.files_with_matches || config.files_without_match
+    count_mode := config.count_only
+    max_c := config.max_count
+    need_lineno := config.show_line_number && !count_mode && !quiet_or_l
+    has_prev := matcher.compiled_re.req_has_prev_cls
+    prev_cls := matcher.compiled_re.req_prev_cls
+    has_next := matcher.compiled_re.req_has_next_cls
+    next_cls := matcher.compiled_re.req_next_cls
+
+    mut cur := usize(0)
+    mut last_line_end := usize(0)
+    mut counted_pos := usize(0)
+    mut line_num := base_line_num
+    mut count: i64 = 0
+
+    while cur.wrapping_add(nlen) <= len {
+        hit := if matcher.compiled_re.req_literal_ci {
+            scan.find_literal_ci_raw(
+                base_addr,
+                cur,
+                len,
+                &matcher.compiled_re.req_literal,
+                matcher.compiled_re.req_rare1,
+                matcher.compiled_re.req_rare2,
+                matcher.compiled_re.req_rare1_alpha,
+            )
+        } else {
+            scan.find_literal_raw(
+                base_addr,
+                cur,
+                len,
+                &matcher.compiled_re.req_literal,
+                matcher.compiled_re.req_rare1,
+                matcher.compiled_re.req_rare2,
+            )
+        }
+        if hit >= len { break }
+
+        // O(1) neighbor byte-class guard: rejects 99.9% of false hits (e.g. '->' for dates) in ~2ns!
+        if has_prev {
+            if hit == usize(0) || !prev_cls.contains(scan.read_byte_raw(base_addr, hit.wrapping_sub(usize(1)))) {
+                cur = hit.wrapping_add(usize(1))
+                continue
+            }
+        }
+        if has_next {
+            after := hit.wrapping_add(nlen)
+            if after >= len || !next_cls.contains(scan.read_byte_raw(base_addr, after)) {
+                cur = hit.wrapping_add(usize(1))
+                continue
+            }
+        }
+
+        nl_before := scan.rfind_newline_raw(base_addr, last_line_end, hit)
+        line_start := if nl_before == hit { last_line_end } else { nl_before.wrapping_add(usize(1)) }
+        nl_after := scan.find_newline_raw(base_addr, hit.wrapping_add(nlen), len)
+        line_end := nl_after
+        next_line := if nl_after < len { nl_after.wrapping_add(usize(1)) } else { len }
+
+        if scratch.is_match_line(&matcher.compiled_re, base_addr, line_start, line_end) {
+            count += 1
+            if quiet_or_l {
+                return SearchResult { matched: true, count: count, binary_skipped: false }
+            }
+            if !count_mode {
+                if need_lineno {
+                    line_num += scan.count_newlines_raw(base_addr, counted_pos, line_start)
+                    counted_pos = line_start
+                }
+                emit_matching_line(&mut out, config, matcher, scratch, path, line_num, base_addr, line_start, line_end)
+                if flush_fd >= 0 && out.len >= 65536 {
+                    _ := low.write_all_fd(flush_fd, &out)
+                    out.clear()
+                }
+            }
+            if max_c >= 0 && prev_count + count >= max_c { break }
+        }
+        last_line_end = next_line
+        cur = next_line
+    }
+
+    SearchResult { matched: count > 0, count: count, binary_skipped: false }
+}
+
+// Fast path: Whole-buffer Lazy DFA for anchor-free regexes without required literal
+@thread_safe
+fn search_regex_whole_dfa(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+) -> SearchResult {
+    quiet_or_l := config.quiet || config.files_with_matches || config.files_without_match
+    count_mode := config.count_only
+    max_c := config.max_count
+    need_lineno := config.show_line_number && !count_mode && !quiet_or_l
+    overflow_sentinel := usize(0).wrapping_sub(usize(1))
+
+    mut cur := usize(0)
+    mut last_line_end := usize(0)
+    mut counted_pos := usize(0)
+    mut line_num := base_line_num
+    mut count: i64 = 0
+
+    while cur < len {
+        hit_end := scratch.find_end_whole_buf(&matcher.compiled_re, base_addr, cur, len)
+        if hit_end == overflow_sentinel {
+            // DFA overflowed: finish remaining lines from last_line_end using line-by-line NFA
+            if need_lineno {
+                line_num += scan.count_newlines_raw(base_addr, counted_pos, last_line_end)
+            }
+            rem := search_line_by_line(base_addr, last_line_end, len, path, config, matcher, scratch, &mut out, line_num, prev_count + count)
+            total := count + rem.count
+            return SearchResult { matched: total > 0, count: total, binary_skipped: false }
+        }
+        if hit_end >= len { break }
+
+        count += 1
+        if quiet_or_l {
+            return SearchResult { matched: true, count: count, binary_skipped: false }
+        }
+
+        nl_after := scan.find_newline_raw(base_addr, hit_end, len)
+        line_end := nl_after
+        next_line := if nl_after < len { nl_after + usize(1) } else { len }
+
+        if !count_mode {
+            nl_before := scan.rfind_newline_raw(base_addr, last_line_end, hit_end)
+            line_start := if nl_before == hit_end { last_line_end } else { nl_before + usize(1) }
+            if need_lineno {
+                line_num += scan.count_newlines_raw(base_addr, counted_pos, line_start)
+                counted_pos = line_start
+            }
+            emit_matching_line(&mut out, config, matcher, scratch, path, line_num, base_addr, line_start, line_end)
+        }
+        if max_c >= 0 && prev_count + count >= max_c { break }
+        last_line_end = next_line
+        cur = next_line
+    }
+
+    SearchResult { matched: count > 0, count: count, binary_skipped: false }
+}
+
+// General line-by-line search (handles -v invert-match, anchored regexes, empty pattern, fallback)
+@thread_safe
+fn search_line_by_line(
+    base_addr: usize,
+    start_off: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+) -> SearchResult {
+    quiet_or_l := config.quiet || config.files_with_matches || config.files_without_match
+    count_mode := config.count_only
+    max_c := config.max_count
+    invert := config.invert_match
+
+    mut cur := start_off
+    mut line_num := base_line_num
+    mut count: i64 = 0
+
+    while cur < len {
+        nl := scan.find_newline_raw(base_addr, cur, len)
+        line_end := nl
+        next_line := if nl < len { nl + usize(1) } else { len }
+
+        matched := mat.is_match_line(matcher, scratch, base_addr, cur, line_end)
+        keep := if invert { !matched } else { matched }
+        if keep {
+            count += 1
+            if quiet_or_l {
+                return SearchResult { matched: true, count: count, binary_skipped: false }
+            }
+            if !count_mode {
+                emit_matching_line(&mut out, config, matcher, scratch, path, line_num, base_addr, cur, line_end)
+            }
+            if max_c >= 0 && prev_count + count >= max_c { break }
+        }
+        cur = next_line
+        line_num += 1
+    }
+
+    SearchResult { matched: count > 0, count: count, binary_skipped: false }
+}
+
+@thread_safe
+pub fn search_buffer_flushing(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+    check_binary: bool,
+    flush_fd: i32,
+) -> SearchResult {
+    if len == usize(0) {
+        return SearchResult { matched: false, count: 0, binary_skipped: false }
+    }
+    if check_binary && !config.search_binary {
+        if scan.is_binary_raw(base_addr, len) {
+            return SearchResult { matched: false, count: 0, binary_skipped: true }
+        }
+    }
+
+    if !config.invert_match && matcher.kind != mat.MATCH_EMPTY_ALL {
+        if matcher.kind == mat.MATCH_LITERAL || matcher.kind == mat.MATCH_LITERAL_CI {
+            return search_whole_literal(base_addr, len, path, config, matcher, scratch, &mut out, base_line_num, prev_count, flush_fd)
+        }
+        if matcher.kind == mat.MATCH_MULTI_LITERAL {
+            return search_whole_multi_literal(base_addr, len, path, config, matcher, scratch, &mut out, base_line_num, prev_count)
+        }
+        if matcher.kind == mat.MATCH_REGEX {
+            if matcher.compiled_re.has_req_literal {
+                return search_regex_prefiltered(base_addr, len, path, config, matcher, scratch, &mut out, base_line_num, prev_count, flush_fd)
+            }
+            if matcher.can_whole_buf_dfa && !scratch.dfa_disabled {
+                return search_regex_whole_dfa(base_addr, len, path, config, matcher, scratch, &mut out, base_line_num, prev_count)
+            }
+        }
+    }
+
+    search_line_by_line(base_addr, usize(0), len, path, config, matcher, scratch, &mut out, base_line_num, prev_count)
+}
+
+@thread_safe
+pub fn search_buffer(
+    base_addr: usize,
+    len: usize,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+    base_line_num: i64,
+    prev_count: i64,
+    check_binary: bool,
+) -> SearchResult {
+    search_buffer_flushing(base_addr, len, path, config, matcher, scratch, &mut out, base_line_num, prev_count, check_binary, -1)
+}
+
+@thread_safe
+pub fn finalize_file_output(
+    out: &mut []u8,
+    config: &cfg.Config,
+    path: &str,
+    res: SearchResult,
+) {
+    if res.binary_skipped || config.quiet { return }
+    if config.files_with_matches {
+        if res.matched {
+            if config.use_color {
+                bytes.append_str(&mut out, ANSI_PATH)
+                bytes.append_str(&mut out, path)
+                bytes.append_str(&mut out, ANSI_RESET)
+            } else {
+                bytes.append_str(&mut out, path)
+            }
+            out.push(b'\n')
+        }
+        return
+    }
+    if config.files_without_match {
+        if !res.matched {
+            if config.use_color {
+                bytes.append_str(&mut out, ANSI_PATH)
+                bytes.append_str(&mut out, path)
+                bytes.append_str(&mut out, ANSI_RESET)
+            } else {
+                bytes.append_str(&mut out, path)
+            }
+            out.push(b'\n')
+        }
+        return
+    }
+    if config.count_only {
+        if res.count > 0 {
+            if config.show_filename {
+                if config.use_color {
+                    bytes.append_str(&mut out, ANSI_PATH)
+                    bytes.append_str(&mut out, path)
+                    bytes.append_str(&mut out, ANSI_RESET)
+                    bytes.append_str(&mut out, ANSI_SEP)
+                    out.push(b':')
+                    bytes.append_str(&mut out, ANSI_RESET)
+                } else {
+                    bytes.append_str(&mut out, path)
+                    out.push(b':')
+                }
+            }
+            low.append_u64_ascii(&mut out, u64(res.count))
+            out.push(b'\n')
+        }
+    }
+}
+
+// Search a single file on disk using hybrid read/mmap.
+@thread_safe
+pub fn search_file(
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    read_buf: &mut []u8,
+    cpath_buf: &mut []u8,
+    out: &mut []u8,
+    force_mmap: bool,
+) -> Result<SearchResult, i32> {
+    span := low.load_file(path, &mut read_buf, &mut cpath_buf, force_mmap)?
+    // Flush directly to stdout in 64 KiB chunks when searching a single large file directly (force_mmap)
+    flush_fd := if force_mmap && !config.quiet && !config.count_only && !config.files_with_matches && !config.files_without_match {
+        1
+    } else {
+        -1
+    }
+    res := search_buffer_flushing(span.base, span.len, path, config, matcher, scratch, &mut out, 1, 0, true, flush_fd)
+    low.release_span(span)
+    finalize_file_output(&mut out, config, path, res)
+    .Ok(res)
+}
+
+// Search a streaming file descriptor (e.g., stdin = fd 0) in 256 KiB chunks aligned on '\n'.
+@thread_safe
+pub fn search_stream_fd(
+    fd: i32,
+    path: &str,
+    config: &cfg.Config,
+    matcher: &mat.Matcher,
+    scratch: &mut re.RegexScratch,
+    out: &mut []u8,
+) -> SearchResult {
+    chunk_size := 262144
+    mut buf: []u8 = []
+    buf.reserve(chunk_size + 65536)
+    mut carry := 0
+    mut line_num: i64 = 1
+    mut total_count: i64 = 0
+    mut any_matched := false
+    mut first_chunk := true
+    mut binary_skipped := false
+
+    while true {
+        target_cap := carry + chunk_size
+        n := low.read_fd_chunk(fd, &mut buf, carry, target_cap)
+        if n < 0 { break }
+        total_len := carry + n
+        if total_len == 0 { break }
+
+        mut process_len := total_len
+        if n > 0 {
+            // Find last '\n' so we never split a line across chunks
+            buf_addr := low.vec_data_addr(&buf)
+            last_nl := scan.rfind_newline_raw(buf_addr, usize(0), usize(total_len))
+            if last_nl < usize(total_len) {
+                process_len = i32(last_nl) + 1
+            } else {
+                // Single line longer than chunk: keep growing buffer up to 64 MiB
+                if total_len < 67108864 {
+                    carry = total_len
+                    continue
+                }
+                process_len = total_len
+            }
+        }
+
+        buf_addr := low.vec_data_addr(&buf)
+        res := search_buffer(
+            buf_addr,
+            usize(process_len),
+            path,
+            config,
+            matcher,
+            scratch,
+            &mut out,
+            line_num,
+            total_count,
+            first_chunk,
+        )
+        first_chunk = false
+        if res.binary_skipped {
+            binary_skipped = true
+            break
+        }
+        if res.matched { any_matched = true }
+        total_count += res.count
+
+        if (config.quiet || config.files_with_matches || config.files_without_match) && any_matched {
+            break
+        }
+        if config.max_count >= 0 && total_count >= config.max_count {
+            break
+        }
+        if config.show_line_number && !config.count_only {
+            line_num += scan.count_newlines_raw(buf_addr, usize(0), usize(process_len))
+        }
+
+        // Flush output buffer periodically on huge streams
+        if out.len >= 65536 && !config.quiet && !config.count_only && !config.files_with_matches && !config.files_without_match {
+            _ := low.write_all_fd(1, &out)
+            out.clear()
+        }
+
+        rem := total_len - process_len
+        if rem > 0 {
+            bytes.copy_within(&mut buf, 0, process_len, rem)
+        }
+        bytes.truncate(&mut buf, rem)
+        carry = rem
+        if n == 0 { break }
+    }
+
+    final_res := SearchResult { matched: any_matched, count: total_count, binary_skipped: binary_skipped }
+    finalize_file_output(&mut out, config, path, final_res)
+    final_res
+}

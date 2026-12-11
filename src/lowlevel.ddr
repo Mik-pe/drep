@@ -1,0 +1,568 @@
+capability unsafe, filesystem, stdio
+
+import std.bytes as bytes
+import sys
+
+@link(darwin = "c", linux = "c", android = "c")
+extern "C" {
+    @link_name("open")
+    @thread_safe
+    fn c_open(path: *const u8, flags: i32) -> i32
+
+    @link_name("read")
+    @thread_safe
+    fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize
+
+    @link_name("write")
+    @thread_safe
+    fn c_write(fd: i32, buf: *const u8, count: usize) -> isize
+
+    @link_name("close")
+    @thread_safe
+    fn c_close(fd: i32) -> i32
+
+    @link_name("fstat")
+    @thread_safe
+    fn c_fstat(fd: i32, buf: *mut u8) -> i32
+
+    @link_name("stat")
+    @thread_safe
+    fn c_stat(path: *const u8, buf: *mut u8) -> i32
+
+    @link_name("mmap")
+    @thread_safe
+    fn c_mmap(addr: ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> ptr
+
+    @link_name("munmap")
+    @thread_safe
+    fn c_munmap(addr: ptr, len: usize) -> i32
+
+    @link_name("madvise")
+    @thread_safe
+    fn c_madvise(addr: ptr, len: usize, advice: i32) -> i32
+
+    @link_name("opendir")
+    @thread_safe
+    fn c_opendir(path: *const u8) -> ptr
+
+    @link_name("readdir")
+    @thread_safe
+    fn c_readdir(dir: ptr) -> ptr
+
+    @link_name("closedir")
+    @thread_safe
+    fn c_closedir(dir: ptr) -> i32
+
+    @link_name("memchr")
+    @thread_safe
+    fn c_memchr(s: *const u8, c: i32, n: usize) -> *const u8
+
+    @link_name("memcmp")
+    @thread_safe
+    fn c_memcmp(a: *const u8, b: *const u8, n: usize) -> i32
+
+    @link_name("memcpy")
+    @thread_safe
+    fn c_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
+
+    @link_name("isatty")
+    @thread_safe
+    fn c_isatty(fd: i32) -> i32
+
+    @link_name("_exit")
+    @thread_safe
+    fn c_fast_exit(code: i32)
+}
+
+@link(darwin = "c")
+extern "C" {
+    @link_name("__error")
+    @thread_safe
+    fn darwin_errno_ptr() -> *const i32
+}
+
+@link(linux = "c")
+extern "C" {
+    @link_name("__errno_location")
+    @thread_safe
+    fn linux_errno_ptr() -> *const i32
+}
+
+pub const FILE_KIND_UNKNOWN: i32 = 0
+pub const FILE_KIND_FILE: i32 = 1
+pub const FILE_KIND_DIR: i32 = 2
+pub const FILE_KIND_OTHER: i32 = 3
+
+pub const MMAP_THRESHOLD: usize = usize(262144)
+
+pub struct StatInfo {
+    ok: bool,
+    kind: i32,
+    size: i64,
+}
+
+pub struct RawSpan {
+    base: usize,
+    len: usize,
+    is_mapped: bool,
+}
+
+@thread_safe
+fn last_errno() -> i32 {
+    unsafe {
+        if target_is("darwin") {
+            return darwin_errno_ptr().read()
+        }
+        if target_is("linux") {
+            return linux_errno_ptr().read()
+        }
+    }
+    0
+}
+
+@thread_safe
+pub fn stdin_is_tty() -> bool {
+    unsafe { c_isatty(0) != 0 }
+}
+
+@thread_safe
+pub fn stdout_is_tty() -> bool {
+    unsafe { c_isatty(1) != 0 }
+}
+
+@thread_safe
+pub fn fast_exit(code: i32) {
+    unsafe { c_fast_exit(code) }
+}
+
+@thread_safe
+fn parse_stat_raw(buf: &[u8; 160]) -> StatInfo {
+    if target_is("darwin") {
+        mode := u32(buf[4]).bit_or(u32(buf[5]).shl(8))
+        mut size_u: u64 = u64(0)
+        for i in 0..8 {
+            size_u = size_u.bit_or(u64(buf[96 + i]).shl(i * 8))
+        }
+        size := size_u.cast_signed()
+        ftype := mode.bit_and(u32(0xF000))
+        kind := if ftype == u32(0x8000) {
+            FILE_KIND_FILE
+        } else if ftype == u32(0x4000) {
+            FILE_KIND_DIR
+        } else {
+            FILE_KIND_OTHER
+        }
+        return StatInfo { ok: true, kind: kind, size: size }
+    }
+    if target_is("linux") && target_is("arm64") {
+        mode := u32(buf[16])
+            .bit_or(u32(buf[17]).shl(8))
+            .bit_or(u32(buf[18]).shl(16))
+            .bit_or(u32(buf[19]).shl(24))
+        mut size_u: u64 = u64(0)
+        for i in 0..8 {
+            size_u = size_u.bit_or(u64(buf[48 + i]).shl(i * 8))
+        }
+        size := size_u.cast_signed()
+        ftype := mode.bit_and(u32(0xF000))
+        kind := if ftype == u32(0x8000) {
+            FILE_KIND_FILE
+        } else if ftype == u32(0x4000) {
+            FILE_KIND_DIR
+        } else {
+            FILE_KIND_OTHER
+        }
+        return StatInfo { ok: true, kind: kind, size: size }
+    }
+    if target_is("linux") && target_is("x86_64") {
+        mode := u32(buf[24])
+            .bit_or(u32(buf[25]).shl(8))
+            .bit_or(u32(buf[26]).shl(16))
+            .bit_or(u32(buf[27]).shl(24))
+        mut size_u: u64 = u64(0)
+        for i in 0..8 {
+            size_u = size_u.bit_or(u64(buf[48 + i]).shl(i * 8))
+        }
+        size := size_u.cast_signed()
+        ftype := mode.bit_and(u32(0xF000))
+        kind := if ftype == u32(0x8000) {
+            FILE_KIND_FILE
+        } else if ftype == u32(0x4000) {
+            FILE_KIND_DIR
+        } else {
+            FILE_KIND_OTHER
+        }
+        return StatInfo { ok: true, kind: kind, size: size }
+    }
+    StatInfo { ok: false, kind: FILE_KIND_UNKNOWN, size: 0 }
+}
+
+@thread_safe
+pub fn stat_path(path: &str, cpath_buf: &mut []u8) -> StatInfo {
+    if path.len == 0 {
+        return StatInfo { ok: false, kind: FILE_KIND_UNKNOWN, size: 0 }
+    }
+    cpath_buf.clear()
+    bytes.append_str(&mut cpath_buf, path)
+    cpath_buf.push(u8(0))
+    mut st: [u8; 160] = [u8(0); 160]
+    unsafe {
+        rc := c_stat(addr_of(&cpath_buf[0]), addr_of(&mut st[0]))
+        if rc != 0 {
+            return StatInfo { ok: false, kind: FILE_KIND_UNKNOWN, size: 0 }
+        }
+    }
+    parse_stat_raw(&st)
+}
+
+@inline
+@thread_safe
+unsafe fn set_vec_len(buf: &mut []u8, new_len: i32) -> *mut u8 {
+    if target_is("arm64") {
+        hdr := load_ptr(addr(&mut buf))
+        data := load_ptr(hdr)
+        store_u64(ptr(usize(hdr) + usize(8)), u64(new_len))
+        return data.cast<u8>().cast_mut()
+    }
+    data := load_ptr(addr(&mut buf))
+    store_u64(ptr(usize(data) - usize(8)), u64(new_len))
+    data.cast<u8>().cast_mut()
+}
+
+@inline
+@thread_safe
+pub fn vec_data_addr(buf: &[]u8) -> usize {
+    if buf.len == 0 { return usize(0) }
+    unsafe { addr_of(&buf[0]).addr() }
+}
+
+// Opens a file and either reads it into `read_buf` (for small files <= MMAP_THRESHOLD)
+// or mmaps it (for large regular files > MMAP_THRESHOLD).
+// Caller MUST call `release_span(span)` when done.
+@thread_safe
+pub fn load_file(path: &str, read_buf: &mut []u8, cpath_buf: &mut []u8, force_mmap: bool) -> Result<RawSpan, i32> {
+    if path.len == 0 { return .Err(22) }
+    cpath_buf.clear()
+    bytes.append_str(&mut cpath_buf, path)
+    cpath_buf.push(u8(0))
+
+    open_flags := if target_is("darwin") { 16777216 } else { 524288 } // O_RDONLY | O_CLOEXEC
+    mut fd := -1
+    unsafe {
+        fd = c_open(addr_of(&cpath_buf[0]), open_flags)
+        if fd < 0 { return .Err(last_errno()) }
+    }
+
+    mut st: [u8; 160] = [u8(0); 160]
+    mut fstat_rc := -1
+    unsafe {
+        fstat_rc = c_fstat(fd, addr_of(&mut st[0]))
+    }
+    if fstat_rc != 0 {
+        err := last_errno()
+        unsafe { _ := c_close(fd) }
+        return .Err(err)
+    }
+
+    info := parse_stat_raw(&st)
+    if !info.ok || info.kind != FILE_KIND_FILE {
+        unsafe { _ := c_close(fd) }
+        if info.kind == FILE_KIND_DIR { return .Err(21) }
+        return .Ok(RawSpan { base: usize(0), len: usize(0), is_mapped: false })
+    }
+    if info.size <= 0 {
+        unsafe { _ := c_close(fd) }
+        return .Ok(RawSpan { base: usize(0), len: usize(0), is_mapped: false })
+    }
+
+    file_size := usize(info.size)
+    should_mmap := (file_size > MMAP_THRESHOLD) || (force_mmap && file_size >= usize(32768))
+    if should_mmap && (target_is("darwin") || target_is("linux")) {
+        unsafe {
+            mapped := c_mmap(ptr(0), file_size, 1, 2, fd, 0) // PROT_READ, MAP_PRIVATE
+            _ := c_close(fd)
+            failed := usize(0).wrapping_sub(usize(1))
+            maddr := usize(mapped)
+            if maddr != usize(0) && maddr != failed {
+                _ := c_madvise(mapped, file_size, 2) // MADV_SEQUENTIAL
+                return .Ok(RawSpan { base: maddr, len: file_size, is_mapped: true })
+            }
+        }
+        // Fallback to read if mmap failed
+        unsafe {
+            fd = c_open(addr_of(&cpath_buf[0]), open_flags)
+            if fd < 0 { return .Err(last_errno()) }
+        }
+    }
+
+    // Read directly into reusable buffer without zero-initialization
+    if info.size > i64(2147483640) {
+        unsafe { _ := c_close(fd) }
+        return .Err(27)
+    }
+    sz := i32(info.size)
+    read_buf.clear()
+    read_buf.reserve(sz)
+    mut total := 0
+    unsafe {
+        dst_base := set_vec_len(&mut read_buf, sz)
+        while total < sz {
+            n := c_read(fd, dst_base.add(usize(total)), usize(sz - total))
+            if n < isize(0) {
+                err := last_errno()
+                if err == 4 { continue } // EINTR
+                _ := set_vec_len(&mut read_buf, 0)
+                _ := c_close(fd)
+                return .Err(err)
+            }
+            if n == isize(0) { break }
+            total += i32(n)
+        }
+        _ := set_vec_len(&mut read_buf, total)
+        _ := c_close(fd)
+        return .Ok(RawSpan { base: dst_base.addr(), len: usize(total), is_mapped: false })
+    }
+    .Err(5)
+}
+
+@thread_safe
+pub fn release_span(span: RawSpan) {
+    if span.is_mapped && span.base != usize(0) && span.len > usize(0) {
+        unsafe {
+            _ := c_munmap(ptr(span.base), span.len)
+        }
+    }
+}
+
+@thread_safe
+pub fn read_fd_chunk(fd: i32, buf: &mut []u8, offset: i32, cap: i32) -> i32 {
+    if cap <= offset { return 0 }
+    want := cap - offset
+    buf.reserve(cap)
+    unsafe {
+        dst_base := set_vec_len(&mut buf, cap)
+        while true {
+            n := c_read(fd, dst_base.add(usize(offset)), usize(want))
+            if n < isize(0) {
+                err := last_errno()
+                if err == 4 { continue }
+                _ := set_vec_len(&mut buf, offset)
+                return -1
+            }
+            got := i32(n)
+            _ := set_vec_len(&mut buf, offset + got)
+            return got
+        }
+    }
+    -1
+}
+
+@inline
+@thread_safe
+pub fn write_all_fd(fd: i32, data: &[]u8) -> bool {
+    if data.len == 0 { return true }
+    mut sent := usize(0)
+    total := usize(data.len)
+    unsafe {
+        base := addr_of(&data[0])
+        while sent < total {
+            n := c_write(fd, base.add(sent), total - sent)
+            if n < isize(0) {
+                err := last_errno()
+                if err == 4 { continue }
+                return false
+            }
+            if n == isize(0) { return false }
+            sent += usize(n)
+        }
+    }
+    true
+}
+
+@inline
+@thread_safe
+pub fn append_raw_bytes(out: &mut []u8, src_addr: usize, count: usize) {
+    if count == usize(0) { return }
+    old_len := out.len
+    add_len := i32(count)
+    new_len := old_len + add_len
+    out.reserve(new_len)
+    unsafe {
+        dst_base := set_vec_len(&mut out, new_len)
+        src_p := ptr(src_addr).cast<u8>()
+        _ := c_memcpy(dst_base.add(usize(old_len)), src_p, count)
+    }
+}
+
+@inline
+@thread_safe
+pub fn append_u64_ascii(out: &mut []u8, value: u64) {
+    mut tmp: [u8; 24] = [u8(0); 24]
+    mut v := value
+    mut pos := 24
+    if v == u64(0) {
+        out.push(b'0')
+        return
+    }
+    while v > u64(0) {
+        pos -= 1
+        q := v / u64(10)
+        rem := v - q * u64(10)
+        tmp[pos] = u8(48 + i32(rem))
+        v = q
+    }
+    count := 24 - pos
+    old_len := out.len
+    new_len := old_len + count
+    if new_len > out.cap() {
+        out.reserve(new_len)
+    }
+    unsafe {
+        dst_base := set_vec_len(&mut out, new_len)
+        mut k := 0
+        while k < count {
+            dst_base.add(usize(old_len + k)).write(tmp[pos + k])
+            k += 1
+        }
+    }
+}
+
+@inline
+@thread_safe
+pub fn memchr_raw(base_addr: usize, start: usize, end: usize, needle: u8) -> usize {
+    if start >= end { return end }
+    unsafe {
+        p := ptr(base_addr + start).cast<u8>()
+        found := c_memchr(p, i32(needle), end - start)
+        if found.is_null() { return end }
+        return found.addr() - base_addr
+    }
+    end
+}
+
+@inline
+@thread_safe
+pub fn memcmp_raw_eq(a_addr: usize, b_addr: usize, len: usize) -> bool {
+    if len == usize(0) { return true }
+    unsafe {
+        return c_memcmp(ptr(a_addr).cast<u8>(), ptr(b_addr).cast<u8>(), len) == 0
+    }
+    false
+}
+
+@inline
+@thread_safe
+pub fn memcmp_raw_slice_eq(a_addr: usize, slice: &[]u8) -> bool {
+    if slice.len == 0 { return true }
+    unsafe {
+        return c_memcmp(ptr(a_addr).cast<u8>(), addr_of(&slice[0]), usize(slice.len)) == 0
+    }
+    false
+}
+
+// Fast zero-stat directory reader using d_type from struct dirent.
+// Appends child subdirectories to `dirs_out` and regular files to `files_out`.
+@thread_safe
+pub fn read_dir_fast(
+    dir_path: &str,
+    dirs_out: &mut []string,
+    files_out: &mut []string,
+    cpath_buf: &mut []u8,
+    join_buf: &mut []u8,
+    include_hidden: bool,
+    follow_symlinks: bool,
+) -> bool {
+    if dir_path.len == 0 { return false }
+    cpath_buf.clear()
+    bytes.append_str(&mut cpath_buf, dir_path)
+    cpath_buf.push(u8(0))
+
+    // Prepare prefix in join_buf: e.g. "dir/" (or "" for "./" strip? keep dir_path + "/")
+    mut prefix_len := dir_path.len
+    mut need_slash := true
+    if dir_path[dir_path.len - 1] == b'/' {
+        need_slash = false
+    }
+    join_buf.clear()
+    bytes.append_str(&mut join_buf, dir_path)
+    if need_slash {
+        join_buf.push(b'/')
+        prefix_len += 1
+    }
+
+    is_darwin := target_is("darwin")
+    unsafe {
+        dir := c_opendir(addr_of(&cpath_buf[0]))
+        if usize(dir) == usize(0) { return false }
+
+        while true {
+            entry := c_readdir(dir)
+            if usize(entry) == usize(0) { break }
+
+            entry_addr := usize(entry)
+            mut d_type := u8(0)
+            mut name_addr := usize(0)
+            mut name_len := 0
+
+            if is_darwin {
+                d_type = load_u8(ptr(entry_addr + usize(20)))
+                name_len = i32(load_u16(ptr(entry_addr + usize(18))))
+                name_addr = entry_addr + usize(21)
+            } else {
+                d_type = load_u8(ptr(entry_addr + usize(18)))
+                name_addr = entry_addr + usize(19)
+                rec_len := i32(load_u16(ptr(entry_addr + usize(16))))
+                max_n := rec_len - 19
+                mut nl := 0
+                while nl < max_n {
+                    if load_u8(ptr(name_addr + usize(nl))) == u8(0) { break }
+                    nl += 1
+                }
+                name_len = nl
+            }
+
+            if name_len <= 0 { continue }
+            first := load_u8(ptr(name_addr))
+            // Fast skip ".", "..", and hidden dotfiles (unless include_hidden)
+            if first == b'.' {
+                if name_len == 1 { continue }
+                if name_len == 2 && load_u8(ptr(name_addr + usize(1))) == b'.' { continue }
+                if !include_hidden { continue }
+            }
+
+            // Build full path in join_buf[0..prefix_len + name_len]
+            full_len := prefix_len + name_len
+            join_buf.reserve(full_len + 1)
+            dst := set_vec_len(&mut join_buf, full_len)
+            _ := c_memcpy(dst.add(usize(prefix_len)), ptr(name_addr).cast<u8>(), usize(name_len))
+
+            mut kind := FILE_KIND_OTHER
+            if d_type == u8(8) {
+                kind = FILE_KIND_FILE
+            } else if d_type == u8(4) {
+                kind = FILE_KIND_DIR
+            } else if d_type == u8(0) || (d_type == u8(10) && follow_symlinks) {
+                // Fallback to stat only when DT_UNKNOWN or following symlinks
+                dst.add(usize(full_len)).write(u8(0))
+                mut st: [u8; 160] = [u8(0); 160]
+                if c_stat(dst.cast_const(), addr_of(&mut st[0])) == 0 {
+                    info := parse_stat_raw(&st)
+                    kind = info.kind
+                }
+            }
+
+            if kind == FILE_KIND_FILE || kind == FILE_KIND_DIR {
+                dec := sys.decode_u8_range(&join_buf, 0, i64(full_len))
+                if dec.ok {
+                    if kind == FILE_KIND_FILE {
+                        files_out.push(move dec.value)
+                    } else {
+                        dirs_out.push(move dec.value)
+                    }
+                }
+            }
+        }
+        _ := c_closedir(dir)
+    }
+    true
+}

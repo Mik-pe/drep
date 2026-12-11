@@ -1,0 +1,158 @@
+capability unsafe, filesystem, stdio
+
+import std.bytes as bytes
+import ..src.config as cfg
+import ..src.lowlevel as low
+import ..src.main as cli
+import ..src.matcher as mat
+import ..src.regex as re
+import ..src.scan as scan
+import ..src.search as search
+
+fn bytes_of(s: &str) -> []u8 {
+    bytes.from_text(s)
+}
+
+@test fn scan_swar_newline_count_and_rfind() {
+    // 5000 consecutive newlines tests 16-bit SWAR horizontal reduction without 8-bit overflow
+    mut all_nl: []u8 = []
+    all_nl.reserve(5000)
+    for _ in 0..5000 { all_nl.push(b'\n') }
+    addr_all := low.vec_data_addr(&all_nl)
+    assert(scan.count_newlines_raw(addr_all, usize(0), usize(5000)) == 5000)
+    assert(scan.count_newlines_raw(addr_all, usize(17), usize(2099)) == 2082)
+
+    // Mixed buffer + backward SWAR rfind_newline_raw
+    mixed := bytes_of("first line\nsecond longer line here\nthird")
+    addr_m := low.vec_data_addr(&mixed)
+    len_m := usize(mixed.len)
+    assert(scan.count_newlines_raw(addr_m, usize(0), len_m) == 2)
+    assert(scan.rfind_newline_raw(addr_m, usize(0), len_m) == usize(34))
+    assert(scan.rfind_newline_raw(addr_m, usize(0), usize(34)) == usize(10))
+    assert(scan.rfind_newline_raw(addr_m, usize(0), usize(10)) == usize(10))
+}
+
+@test fn scan_swar_ci_and_any2_any3() {
+    hay := bytes_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_end")
+    ha := low.vec_data_addr(&hay)
+    hl := usize(hay.len)
+
+    assert(scan.find_byte_ci_raw(ha, usize(0), hl, b'z') == usize(35))
+    assert(scan.find_byte_ci_raw(ha, usize(36), hl, b'z') == usize(61))
+    assert(scan.find_byte_ci_raw(ha, usize(62), hl, b'z') == hl)
+
+    assert(scan.find_any2_raw(ha, usize(0), hl, b'X', b'q') == usize(26))
+    assert(scan.find_any3_raw(ha, usize(0), hl, b'_', b'Z', b'Q') == usize(52))
+
+    needle := bytes_of("wxyzABC")
+    (r1, r2) := scan.pick_rare_pair(&needle, false)
+    assert(scan.find_literal_raw(ha, usize(0), hl, &needle, r1, r2) == usize(32))
+
+    needle_ci := bytes_of("wxyzabc")
+    (cr1, cr2) := scan.pick_rare_pair(&needle_ci, true)
+    r1a := scan.is_ascii_alpha(needle_ci[i32(cr1)])
+    assert(scan.find_literal_ci_raw(ha, usize(0), hl, &needle_ci, cr1, cr2, r1a) == usize(32))
+}
+
+@test fn regex_analysis_and_matching() {
+    // Exact literal detection
+    c_lit := re.compile("hello_world", false).unwrap()
+    assert(c_lit.exact.is_exact_literal)
+    assert(!c_lit.exact.exact_ci)
+    assert(c_lit.exact.exact_bytes.len == 11)
+
+    // Exact multi-literal detection
+    c_multi := re.compile("foo|bar|baz", false).unwrap()
+    assert(c_multi.exact.is_exact_multi)
+    assert(c_multi.exact.multi_literals.len == 3)
+
+    // Required inner literal extraction
+    c_req := re.compile("[a-z]+Error[0-9]+", false).unwrap()
+    assert(c_req.regex.has_req_literal)
+    assert(c_req.regex.req_literal.len == 5) // "Error"
+
+    // DFA and NFA matching
+    mut scratch := re.RegexScratch::new()
+    line1 := bytes_of("  pub fn parse_args(x: i32) -> i32 {")
+    line2 := bytes_of("  private_helper()")
+    c_fn := re.compile("pub\\s+fn\\s+[a-z_]+", false).unwrap().regex
+    assert(scratch.is_match_line(&c_fn, low.vec_data_addr(&line1), usize(0), usize(line1.len)))
+    assert(!scratch.is_match_line(&c_fn, low.vec_data_addr(&line2), usize(0), usize(line2.len)))
+
+    // Anchors ^ and $
+    c_anc := re.compile("^abc[0-9]{2,3}$", false).unwrap().regex
+    mut sc2 := re.RegexScratch::new()
+    ok_line := bytes_of("abc42")
+    bad_line1 := bytes_of("xabc42")
+    bad_line2 := bytes_of("abc42x")
+    bad_line3 := bytes_of("abc4")
+    assert(sc2.is_match_line(&c_anc, low.vec_data_addr(&ok_line), usize(0), usize(ok_line.len)))
+    assert(!sc2.is_match_line(&c_anc, low.vec_data_addr(&bad_line1), usize(0), usize(bad_line1.len)))
+    assert(!sc2.is_match_line(&c_anc, low.vec_data_addr(&bad_line2), usize(0), usize(bad_line2.len)))
+    assert(!sc2.is_match_line(&c_anc, low.vec_data_addr(&bad_line3), usize(0), usize(bad_line3.len)))
+
+    // Word boundary \b
+    c_wb := re.compile("\\bcat\\b", false).unwrap().regex
+    mut sc3 := re.RegexScratch::new()
+    wb_yes := bytes_of("a cat sat")
+    wb_no := bytes_of("concatenate")
+    assert(sc3.is_match_line(&c_wb, low.vec_data_addr(&wb_yes), usize(0), usize(wb_yes.len)))
+    assert(!sc3.is_match_line(&c_wb, low.vec_data_addr(&wb_no), usize(0), usize(wb_no.len)))
+}
+
+@test fn regex_greedy_vs_lazy_spans() {
+    line := bytes_of("<tag>one</tag><tag>two</tag>")
+    la := low.vec_data_addr(&line)
+    ll := usize(line.len)
+
+    c_greedy := re.compile("<.*>", false).unwrap().regex
+    mut sc1 := re.RegexScratch::new()
+    (ok1, s1, e1) := sc1.find_span_in_line(&c_greedy, la, usize(0), usize(0), ll)
+    assert(ok1 && s1 == usize(0) && e1 == ll)
+
+    c_lazy := re.compile("<.*?>", false).unwrap().regex
+    mut sc2 := re.RegexScratch::new()
+    (ok2, s2, e2) := sc2.find_span_in_line(&c_lazy, la, usize(0), usize(0), ll)
+    assert(ok2 && s2 == usize(0) && e2 == usize(5))
+}
+
+@test fn cli_argument_parsing() {
+    args: []string = ["-rni", "-m5", "-j4", "--color=never", "-e", "foo", "-e", "bar", "src"]
+    c := cli.parse_args(&args).unwrap()
+    assert(c.recursive && c.line_number && c.ignore_case)
+    assert(c.max_count == 5)
+    assert(c.threads == 4)
+    assert(c.patterns.len == 2)
+    assert(c.patterns[0] == "foo" && c.patterns[1] == "bar")
+    assert(c.paths.len == 1 && c.paths[0] == "src")
+
+    // Error on invalid option
+    bad: []string = ["--nonexistent-flag", "foo"]
+    assert(cli.parse_args(&bad).is_err())
+}
+
+@test fn search_buffer_count_and_invert() {
+    data := bytes_of("alpha\nbeta\ngamma\nalpha beta\n")
+    da := low.vec_data_addr(&data)
+    dl := usize(data.len)
+
+    mut config := cfg.Config::default_config()
+    config.patterns.push("alpha")
+    config.show_line_number = true
+    matcher := mat.compile_matcher(&config).unwrap()
+    mut scratch := re.RegexScratch::new()
+    mut out: []u8 = []
+
+    res := search.search_buffer(da, dl, "test.txt", &config, &matcher, &mut scratch, &mut out, 1, 0, false)
+    assert(res.matched && res.count == 2)
+    text := bytes.decode(&out).unwrap()
+    assert(text == "1:alpha\n4:alpha beta\n")
+
+    // Invert match
+    config.invert_match = true
+    out.clear()
+    res_inv := search.search_buffer(da, dl, "test.txt", &config, &matcher, &mut scratch, &mut out, 1, 0, false)
+    assert(res_inv.matched && res_inv.count == 2)
+    text_inv := bytes.decode(&out).unwrap()
+    assert(text_inv == "2:beta\n3:gamma\n")
+}
