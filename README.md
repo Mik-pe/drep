@@ -1,4 +1,14 @@
-# drep
+<p align="center">
+  <img src="docs/banner.jpg" alt="drep — Dunder storm troll mascot holding a glowing lightning magnifying glass with DREP wordmark" width="100%">
+</p>
+
+<p align="center">
+  <a href="#benchmarks-apple-silicon-macos">Benchmarks</a> ·
+  <a href="#build-test--install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#project-layout">Architecture</a> ·
+  <a href="https://github.com/Mik-pe/dunder">Dunder</a>
+</p>
 
 **drep** (*Dunder grep*) is a high-performance, multi-threaded line-oriented search tool written **100% in [Dunder](https://github.com/Mik-pe/dunder)**.
 
